@@ -197,10 +197,18 @@ def init_distributed(args):
     LOCAL_RANK = int(os.environ.get("LOCAL_RANK", 0))
     WORLD_SIZE = int(os.environ.get("WORLD_SIZE", 1))
     if WORLD_SIZE > 1:
-        torch.distributed.init_process_group(
-            "nccl", rank=GLOBAL_RANK, world_size=WORLD_SIZE
-        )
         assert torch.cuda.is_available(), "Distributed mode requires CUDA"
+        # Bind this rank to its GPU before the process group exists.  Otherwise
+        # NCCL infers the device from the global rank and every rank on a node
+        # lands on device 0, which deadlocks multi-node runs during the first
+        # collective.  Passing device_id also lets NCCL skip that guess.
+        torch.cuda.set_device(torch.device("cuda", LOCAL_RANK))
+        torch.distributed.init_process_group(
+            "nccl",
+            rank=GLOBAL_RANK,
+            world_size=WORLD_SIZE,
+            device_id=torch.device("cuda", LOCAL_RANK),
+        )
         assert (
             torch.distributed.is_initialized()
         ), "Distributed mode requires init_distributed() to be called first"

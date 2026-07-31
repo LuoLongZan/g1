@@ -23,6 +23,7 @@ from gaussian_renderer.loss_distribution import (
 from utils.general_utils import prepare_output_and_logger, globally_sync_for_timer
 import utils.general_utils as utils
 from utils.timer import Timer, End2endTimer
+from utils import profile_phases
 from tqdm import tqdm
 from utils.image_utils import psnr
 import torch.distributed as dist
@@ -35,6 +36,8 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
 
     timers = Timer(args)
     utils.set_timers(timers)
+    prof = profile_phases.PhaseProfiler(args)
+    profile_phases.set_profiler(prof)
     prepare_output_and_logger(dataset_args)
     utils.log_cpu_memory_usage("at the beginning of training")
     start_from_this_iteration = 1
@@ -103,6 +106,8 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
         gaussians.update_learning_rate(iteration)
         num_trained_batches += 1
         timers.clear()
+        prof.begin_step()
+        prof.start("sample_cameras")
         if args.nsys_profile:
             nvtx.range_push(f"iteration[{iteration},{iteration+args.bsz})")
         # Every 1000 its we increase the levels of SH up to a maximum degree
@@ -135,6 +140,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
 
         with torch.no_grad():
             # Prepare Workload division strategy
+            prof.start("prepare_strategies")
             timers.start("prepare_strategies")
             batched_strategies, gpuid2tasks = start_strategy_final(
                 batched_cameras, strategy_history
@@ -142,12 +148,14 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             timers.stop("prepare_strategies")
 
             # Load ground-truth images to GPU
+            prof.start("load_cameras")
             timers.start("load_cameras")
             load_camera_from_cpu_to_all_gpu(
                 batched_cameras, batched_strategies, gpuid2tasks
             )
             timers.stop("load_cameras")
 
+        prof.start("fwd_preprocess")
         if args.backend == "gsplat":
             batched_screenspace_pkg = (
                 gsplat_distributed_preprocess3dgs_and_all2all_final(
@@ -159,6 +167,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                     mode="train",
                 )
             )
+            prof.start("fwd_render")
             batched_image, batched_compute_locally = gsplat_render_final(
                 batched_screenspace_pkg, batched_strategies
             )
@@ -175,6 +184,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                 batched_strategies=batched_strategies,
                 mode="train",
             )
+            prof.start("fwd_render")
             batched_image, batched_compute_locally = render_final(
                 batched_screenspace_pkg, batched_strategies
             )
@@ -183,6 +193,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                 for cuda_args in batched_screenspace_pkg["batched_cuda_args"]
             ]
 
+        prof.start("loss")
         loss_sum, batched_losses = batched_loss_computation(
             batched_image,
             batched_cameras,
@@ -191,14 +202,17 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             batch_statistic_collector,
         )
 
+        prof.start("backward")
         timers.start("backward")
         loss_sum.backward()
         timers.stop("backward")
+        prof.stop("backward")
         utils.check_initial_gpu_memory_usage("after backward")
 
         with torch.no_grad():
             # Adjust workload division strategy.
             globally_sync_for_timer()
+            prof.start("finish_strategy")
             timers.start("finish_strategy_final")
             finish_strategy_final(
                 batched_cameras,
@@ -209,6 +223,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             timers.stop("finish_strategy_final")
 
             # Sync losses in the batch
+            prof.start("sync_loss_log")
             timers.start("sync_loss_and_log")
             batched_losses = torch.tensor(batched_losses, device="cuda")
             if utils.DEFAULT_GROUP.size() > 1:
@@ -236,9 +251,11 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             )
             log_file.write(log_string)
             timers.stop("sync_loss_and_log")
+            prof.stop("sync_loss_log")
 
             # Evaluation
             end2end_timers.stop()
+            prof.start("evaluation")
             training_report(
                 iteration,
                 l1_loss,
@@ -248,15 +265,18 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                 background,
                 args.backend,
             )
+            prof.stop("evaluation")
             end2end_timers.start()
 
             # Densification
+            prof.start("densification")
             if args.backend == "gsplat":
                 gsplat_densification(
                     iteration, scene, gaussians, batched_screenspace_pkg
                 )
             else:
                 densification(iteration, scene, gaussians, batched_screenspace_pkg)
+            prof.stop("densification")
 
             # Save Gaussians
             if any(
@@ -314,6 +334,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
 
             # Optimizer step
             if iteration < opt_args.iterations:
+                prof.start("optimizer_step")
                 timers.start("optimizer_step")
 
                 if (
@@ -327,9 +348,11 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                     gaussians.optimizer.step()
                 gaussians.optimizer.zero_grad(set_to_none=True)
                 timers.stop("optimizer_step")
+                prof.stop("optimizer_step")
                 utils.check_initial_gpu_memory_usage("after optimizer step")
 
         # Finish a iteration and clean up
+        prof.end_step()
         torch.cuda.synchronize()
         for (
             viewpoint_cam
@@ -349,6 +372,19 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             torch.cuda.max_memory_allocated() / 1024 / 1024 / 1024
         )
     )
+
+    if prof.enabled:
+        report = prof.write()
+        if report is not None:
+            table = prof.format_table()
+            log_file.write("\n" + table + "\n")
+            if utils.GLOBAL_RANK == 0:
+                print("\n" + table)
+        else:
+            log_file.write(
+                "\nphase profile: no batches recorded "
+                "(warmup {} exceeded the run length)\n".format(prof.warmup_batches)
+            )
     progress_bar.close()
 
 

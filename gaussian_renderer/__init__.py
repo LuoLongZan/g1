@@ -25,6 +25,7 @@ from gsplat import (
 )
 from scene.gaussian_model import GaussianModel
 import utils.general_utils as utils
+from utils import profile_phases
 import torch.distributed.nn.functional as dist_func
 
 
@@ -546,9 +547,12 @@ def all_to_all_communication_final(
     batched_strategies,
 ):
     num_cameras = len(batched_rasterizers)
+    prof = profile_phases.get_profiler()
     # gpui_to_gpuj_camk_size
     # gpui_to_gpuj_camk_send_ids
 
+    if prof is not None:
+        prof.start_nested("fwd_a2a_local2j")
     local_to_gpuj_camk_size = [[] for j in range(utils.DEFAULT_GROUP.size())]
     local_to_gpuj_camk_send_ids = [[] for j in range(utils.DEFAULT_GROUP.size())]
     for k in range(num_cameras):
@@ -568,7 +572,11 @@ def all_to_all_communication_final(
                 local_to_gpuj_camk_send_ids[j].append(
                     torch.empty((0, 1), dtype=torch.int64)
                 )
+    if prof is not None:
+        prof.stop_nested("fwd_a2a_local2j")
 
+    if prof is not None:
+        prof.start_nested("fwd_a2a_sizes")
     gpui_to_gpuj_imgk_size = torch.zeros(
         (utils.DEFAULT_GROUP.size(), utils.DEFAULT_GROUP.size(), num_cameras),
         dtype=torch.int,
@@ -583,8 +591,12 @@ def all_to_all_communication_final(
         group=utils.DEFAULT_GROUP,
     )
     gpui_to_gpuj_imgk_size = gpui_to_gpuj_imgk_size.cpu().numpy().tolist()
+    if prof is not None:
+        prof.stop_nested("fwd_a2a_sizes")
 
     def one_all_to_all(batched_tensors, use_function_version=False):
+        if prof is not None:
+            prof.start_nested("fwd_a2a_pack")
         tensor_to_rki = []
         tensor_from_rki = []
         for i in range(utils.DEFAULT_GROUP.size()):
@@ -605,6 +617,9 @@ def all_to_all_communication_final(
                     device="cuda",
                 )
             )
+        if prof is not None:
+            prof.stop_nested("fwd_a2a_pack")
+            prof.start_nested("fwd_a2a_collective")
 
         if (
             use_function_version
@@ -620,6 +635,11 @@ def all_to_all_communication_final(
                 input_tensor_list=tensor_to_rki,
                 group=utils.DEFAULT_GROUP,
             )
+        if prof is not None:
+            prof.stop_nested("fwd_a2a_collective")
+            if use_function_version:
+                prof.mark_backward_a2a(tensor_to_rki, tensor_from_rki)
+            prof.start_nested("fwd_a2a_unpack")
 
         # tensor_from_rki: (world_size, (all data received from all other GPUs))
         for i in range(utils.DEFAULT_GROUP.size()):
@@ -636,6 +656,8 @@ def all_to_all_communication_final(
                     dim=0,
                 ).contiguous()
             )
+        if prof is not None:
+            prof.stop_nested("fwd_a2a_unpack")
 
         return tensors_per_camera
 
@@ -1000,6 +1022,9 @@ def distributed_preprocess3dgs_and_all2all_final(
         }
         return batched_screenspace_pkg
 
+    prof = profile_phases.get_profiler()
+    if prof is not None:
+        prof.start("fwd_a2a")
     if timers is not None:
         timers.start("forward_all_to_all_communication")
     (
@@ -1018,6 +1043,8 @@ def distributed_preprocess3dgs_and_all2all_final(
     utils.check_initial_gpu_memory_usage("after forward_all_to_all_communication")
     if timers is not None:
         timers.stop("forward_all_to_all_communication")
+    if prof is not None:
+        prof.stop("fwd_a2a")
 
     batched_screenspace_pkg = {
         "batched_locally_preprocessed_mean2D": batched_means2D,

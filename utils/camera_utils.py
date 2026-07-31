@@ -210,7 +210,27 @@ def decompressed_images_from_camInfos_multiprocess_sharedmem(
 def cameraList_from_camInfos(cam_infos, args):
     args = get_args()
 
-    if args.multiprocesses_image_loading:
+    # This pool is created after init_process_group, so `fork` copies a process
+    # that already holds CUDA and NCCL state.  The copy inherits the
+    # communicator's descriptors without its device context, and the next
+    # collective then hangs forever with every rank parked in the same barrier.
+    # Decode in-process instead whenever the run is distributed: only
+    # LOCAL_RANK 0 decodes under distributed_dataset_storage anyway, so the pool
+    # bought little, and avoiding the fork entirely keeps the failure mode out
+    # of reach.  A `forkserver` pool also clears the hang, but it needs the
+    # rank/image-size globals shipped to each worker explicitly, which is more
+    # machinery than the saved decode time justifies.
+    use_pool = args.multiprocesses_image_loading and utils.WORLD_SIZE == 1
+    if args.multiprocesses_image_loading and not use_pool:
+        log_file = get_log_file()
+        if log_file is not None:
+            log_file.write(
+                "[NOTE]: decoding images in-process; the loader pool is "
+                "disabled for distributed runs because forking after NCCL "
+                "init hangs the next collective.\n"
+            )
+
+    if use_pool:
         decompressed_images = decompressed_images_from_camInfos_multiprocess(
             cam_infos, args
         )

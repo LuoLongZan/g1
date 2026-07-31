@@ -183,6 +183,14 @@ class BenchmarkParams(ParamGroup):
         self.check_cpu_memory = False  # check cpu memory usage.
         self.log_memory_summary = False
 
+        # Non-overlapping phase profiler (utils/profile_phases.py).  Unlike
+        # enable_timer it records every step in the measured window and never
+        # injects extra cuda synchronizations inside the step.
+        self.profile_phases = False
+        self.profile_warmup_batches = 20  # batches skipped before recording.
+        self.profile_max_batches = -1  # -1 records until the run ends.
+        self.profile_output = ""  # defaults to log_folder/phase_profile_*.json
+
         super().__init__(parser, "Benchmark Parameters")
 
 
