@@ -132,7 +132,7 @@ torch::Tensor GetPixelsComputeLocallyAndInRect(
 /////////////////////////////// Render ///////////////////////////////
 
 
-std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RenderGaussiansCUDA(
 	const torch::Tensor& background,
     const int image_height,
@@ -153,6 +153,7 @@ RenderGaussiansBackwardCUDA(
 	const torch::Tensor& geomBuffer,
 	const torch::Tensor& binningBuffer,
 	const torch::Tensor& imageBuffer,
+	const torch::Tensor& contributionBitset,
 	const torch::Tensor& compute_locally,
     const torch::Tensor& dL_dout_color,
 	const torch::Tensor& means2D,
@@ -160,6 +161,10 @@ RenderGaussiansBackwardCUDA(
 	const torch::Tensor& rgb,
 	const bool debug,
 	const pybind11::dict &args);
+
+void FlushDeferredRasterizerTimersCUDA();
+
+std::size_t DeferredRasterizerTimerCountCUDA();
 
 
 
@@ -177,6 +182,17 @@ torch::Tensor GetLocal2jIdsBoolCUDA(
 	const torch::Tensor& dist_global_strategy,
 	const pybind11::dict &args);
 
+torch::Tensor GetLocal2jIdsBoolOpacityAwareCUDA(
+	int image_height,
+	int image_width,
+	int mp_rank,
+	int mp_world_size,
+	const torch::Tensor& means2D,
+	const torch::Tensor& radii,
+	const torch::Tensor& conic_opacity,
+	const torch::Tensor& dist_global_strategy,
+	const pybind11::dict &args);
+
 torch::Tensor GetLocal2jIdsBoolAdjustMode6CUDA(
 	int image_height,
 	int image_width,
@@ -186,6 +202,13 @@ torch::Tensor GetLocal2jIdsBoolAdjustMode6CUDA(
 	const torch::Tensor& radii,
 	const torch::Tensor& rectangles,
 	const pybind11::dict &args);
+
+torch::Tensor OwnerTileRouteSelectRowsBoolCUDA(
+	int image_height,
+	int image_width,
+	const torch::Tensor& means2D,
+	const torch::Tensor& radii,
+	const torch::Tensor& tile_mask);
 
 
 std::tuple<int, int, int> GetBlockXY();

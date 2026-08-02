@@ -115,6 +115,7 @@ namespace CudaRasterizer
 			std::function<char* (size_t)> geometryBuffer,
 			std::function<char* (size_t)> binningBuffer,
 			std::function<char* (size_t)> imageBuffer,
+			std::function<uint32_t* (size_t)> contributionBitsetBuffer,
 			const int P,
 			const float* background,
 			const int width, int height,
@@ -138,6 +139,7 @@ namespace CudaRasterizer
 			char* geom_buffer,
 			char* binning_buffer,
 			char* img_buffer,//buffer that contains intermedia results
+			const uint32_t* contribution_bitset,
 			bool* compute_locally,
 			const float* dL_dpix,//gradient of output
 			float* dL_dmean2D,

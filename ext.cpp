@@ -20,8 +20,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("get_distribution_strategy", &GetDistributionStrategyCUDA);
   m.def("render_gaussians", &RenderGaussiansCUDA);
   m.def("render_gaussians_backward", &RenderGaussiansBackwardCUDA);
+  m.def("flush_deferred_rasterizer_timers", &FlushDeferredRasterizerTimersCUDA);
+  m.def("deferred_rasterizer_timer_count", &DeferredRasterizerTimerCountCUDA);
   m.def("get_local2j_ids_bool", &GetLocal2jIdsBoolCUDA);
+  m.def("get_local2j_ids_bool_opacity_aware", &GetLocal2jIdsBoolOpacityAwareCUDA);
   m.def("get_local2j_ids_bool_adjust_mode6", &GetLocal2jIdsBoolAdjustMode6CUDA);
+  m.def("owner_tile_route_select_rows_bool", &OwnerTileRouteSelectRowsBoolCUDA);
 
   // Image Distribution Utilities
   m.def("get_touched_locally", &GetTouchedLocally);

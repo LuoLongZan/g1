@@ -15,6 +15,21 @@ import torch
 from . import _C
 import time
 
+try:
+    import utils.general_utils as grendel_utils
+except Exception:
+    grendel_utils = None
+
+
+def flush_deferred_rasterizer_timers():
+    """Resolve opt-in per-camera CUDA timer records with one device wait."""
+    _C.flush_deferred_rasterizer_timers()
+
+
+def deferred_rasterizer_timer_count():
+    """Return unresolved timer-record count for diagnostics and tests."""
+    return int(_C.deferred_rasterizer_timer_count())
+
 def cpu_deep_copy_tuple(input_tuple):
     copied_tensors = [item.cpu().clone() if isinstance(item, torch.Tensor) else item for item in input_tuple]
     return tuple(copied_tensors)
@@ -82,7 +97,10 @@ class _PreprocessGaussians(torch.autograd.Function):
 
         # Keep relevant tensors for backward
         ctx.raster_settings = raster_settings
-        ctx.cuda_args = cuda_args
+        # Freeze native mode switches for backward while retaining the shared
+        # nested stats_collector dict.  Mutating a caller-owned flag between
+        # forward and backward must not reinterpret saved scratch buffers.
+        ctx.cuda_args = dict(cuda_args)
         ctx.num_rendered = num_rendered
         ctx.save_for_backward(means3D, scales, rotations, sh, means2D, depths, radii, cov3D, conic_opacity, rgb, clamped)
         ctx.mark_non_differentiable(radii, depths)
@@ -219,14 +237,41 @@ class _RenderGaussians(torch.autograd.Function):
         # torch.cuda.synchronize()
         # render_forward_start_time = time.time()
 
-        num_rendered, color, n_render, n_consider, n_contrib, geomBuffer, binningBuffer, imgBuffer = _C.render_gaussians(*args)
+        (
+            num_rendered,
+            color,
+            n_render,
+            n_consider,
+            n_contrib,
+            geomBuffer,
+            binningBuffer,
+            imgBuffer,
+            contribution_bitset,
+        ) = _C.render_gaussians(*args)
 
         # Keep relevant tensors for backward
         ctx.raster_settings = raster_settings
-        ctx.cuda_args = cuda_args
+        # See preprocess above: a shallow copy freezes scalar mode switches but
+        # intentionally keeps stats_collector shared with the training loop.
+        ctx.cuda_args = dict(cuda_args)
         ctx.num_rendered = num_rendered
+        ctx.has_contribution_bitset = bool(
+            cuda_args.get("rasterizer_contribution_bitset", False)
+        )
         # ctx.render_forward_start_time = render_forward_start_time
-        ctx.save_for_backward(means2D, conic_opacity, rgb, geomBuffer, binningBuffer, imgBuffer, compute_locally, extended_compute_locally)
+        saved_tensors = (
+            means2D,
+            conic_opacity,
+            rgb,
+            geomBuffer,
+            binningBuffer,
+            imgBuffer,
+            compute_locally,
+            extended_compute_locally,
+        )
+        if ctx.has_contribution_bitset:
+            saved_tensors += (contribution_bitset,)
+        ctx.save_for_backward(*saved_tensors)
         ctx.mark_non_differentiable(n_render, n_consider, n_contrib)
 
         return color, n_render, n_consider, n_contrib
@@ -240,7 +285,24 @@ class _RenderGaussians(torch.autograd.Function):
         raster_settings = ctx.raster_settings
         cuda_args = ctx.cuda_args
         # render_forward_start_time = ctx.render_forward_start_time
-        means2D, conic_opacity, rgb, geomBuffer, binningBuffer, imgBuffer, compute_locally, extended_compute_locally = ctx.saved_tensors
+        (
+            means2D,
+            conic_opacity,
+            rgb,
+            geomBuffer,
+            binningBuffer,
+            imgBuffer,
+            compute_locally,
+            extended_compute_locally,
+        ) = ctx.saved_tensors[:8]
+        if ctx.has_contribution_bitset:
+            contribution_bitset = ctx.saved_tensors[8]
+        else:
+            # The C++ default path requires a positional tensor argument but
+            # never reads it.  A zero-element tensor has no device storage.
+            contribution_bitset = torch.empty(
+                (0, 8), dtype=torch.int32, device=means2D.device
+            )
 
         # Restructure args as C++ method expects them
         args = (raster_settings.bg,
@@ -248,6 +310,7 @@ class _RenderGaussians(torch.autograd.Function):
                 geomBuffer,
                 binningBuffer,
                 imgBuffer,
+                contribution_bitset,
                 compute_locally,# buffer
                 grad_color,# gradient of output of this operator
                 means2D,
@@ -256,7 +319,15 @@ class _RenderGaussians(torch.autograd.Function):
                 raster_settings.debug,
                 cuda_args)
 
-        dL_dmeans2D, dL_dconic_opacity, dL_dcolors = _C.render_gaussians_backward(*args)
+        timers = grendel_utils.get_timers() if grendel_utils is not None else None
+        detail_timer = bool(cuda_args.get("backward_detail_timer", False))
+        if detail_timer and timers is not None:
+            timers.start("backward_render_gaussians")
+        try:
+            dL_dmeans2D, dL_dconic_opacity, dL_dcolors = _C.render_gaussians_backward(*args)
+        finally:
+            if detail_timer and timers is not None:
+                timers.stop("backward_render_gaussians")
 
         # Used when cuda_args["avoid_pixel_all2all"] is True.
         # torch.cuda.synchronize()

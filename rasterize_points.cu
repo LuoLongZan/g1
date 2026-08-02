@@ -21,6 +21,8 @@
 #include "cuda_rasterizer/config.h"
 #include "cuda_rasterizer/rasterizer.h"
 #include "cuda_rasterizer/auxiliary.h"
+#include "cuda_rasterizer/exact_support.h"
+#include "cuda_rasterizer/timers.h"
 #include <fstream>
 #include <string>
 #include <functional>
@@ -34,6 +36,15 @@ std::function<char*(size_t N)> resizeFunctional(torch::Tensor& t) {
 		return reinterpret_cast<char*>(t.contiguous().data_ptr());
     };
     return lambda;
+}
+
+std::function<uint32_t*(size_t N)> resizeContributionBitsetFunctional(
+	torch::Tensor& t) {
+	auto lambda = [&t](size_t N) {
+		t.resize_({static_cast<long long>(N), NUM_WARPS});
+		return reinterpret_cast<uint32_t*>(t.data_ptr<int32_t>());
+	};
+	return lambda;
 }
 
 torch::Tensor markVisible(
@@ -273,7 +284,7 @@ torch::Tensor GetDistributionStrategyCUDA(
 
 /////////////////////////////// Render ///////////////////////////////
 
-std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RenderGaussiansCUDA(
 	const torch::Tensor& background,
     const int image_height,
@@ -308,9 +319,14 @@ RenderGaussiansCUDA(
   torch::Tensor geomBuffer = torch::empty({0}, options.device(device));
   torch::Tensor binningBuffer = torch::empty({0}, options.device(device));
   torch::Tensor imgBuffer = torch::empty({0}, options.device(device));
+  // This tensor has no storage in the default-off path.  When enabled it is
+  // resized only after the exact sorted intersection count is known.
+  torch::Tensor contributionBitset = torch::empty({0, NUM_WARPS}, int_opts);
   std::function<char*(size_t)> geomFunc = resizeFunctional(geomBuffer);
   std::function<char*(size_t)> binningFunc = resizeFunctional(binningBuffer);
   std::function<char*(size_t)> imgFunc = resizeFunctional(imgBuffer);
+  std::function<uint32_t*(size_t)> contributionBitsetFunc =
+	resizeContributionBitsetFunctional(contributionBitset);
   
   int rendered = 0;
   if(P != 0)
@@ -319,6 +335,7 @@ RenderGaussiansCUDA(
 		geomFunc,
 		binningFunc,
 		imgFunc,//buffer
+		contributionBitsetFunc,
 	    P,
 		background.contiguous().data<float>(),
 		W, H,//image setting
@@ -335,7 +352,9 @@ RenderGaussiansCUDA(
 		debug,
 		args);
   }
-  return std::make_tuple(rendered, out_color, n_render, n_consider, n_contrib, geomBuffer, binningBuffer, imgBuffer);
+  return std::make_tuple(
+	rendered, out_color, n_render, n_consider, n_contrib,
+	geomBuffer, binningBuffer, imgBuffer, contributionBitset);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
@@ -345,6 +364,7 @@ RenderGaussiansBackwardCUDA(
 	const torch::Tensor& geomBuffer,
 	const torch::Tensor& binningBuffer,
 	const torch::Tensor& imageBuffer,
+	const torch::Tensor& contributionBitset,
 	const torch::Tensor& compute_locally,
     const torch::Tensor& dL_dout_color,
 	const torch::Tensor& means2D,// (P, 2)
@@ -362,6 +382,27 @@ RenderGaussiansBackwardCUDA(
   torch::Tensor dL_dconic = torch::zeros({P, 2, 2}, means2D.options());//The requires_grad property for the gradient tensor is typically False
   torch::Tensor dL_dopacity = torch::zeros({P, 1}, means2D.options());
 
+  const bool use_contribution_bitset =
+	args.contains("rasterizer_contribution_bitset") &&
+	args["rasterizer_contribution_bitset"].cast<bool>();
+  const uint32_t* contribution_bitset_ptr = nullptr;
+  if (use_contribution_bitset)
+  {
+	TORCH_CHECK(contributionBitset.is_cuda(),
+		"contribution bitset must be a CUDA tensor");
+	TORCH_CHECK(contributionBitset.scalar_type() == at::kInt,
+		"contribution bitset must have int32 words");
+	TORCH_CHECK(contributionBitset.is_contiguous(),
+		"contribution bitset must be contiguous");
+	TORCH_CHECK(contributionBitset.dim() == 2 &&
+		contributionBitset.size(0) == R &&
+		contributionBitset.size(1) == NUM_WARPS,
+		"contribution bitset must have shape [num_intersections, ",
+		NUM_WARPS, "]");
+	contribution_bitset_ptr = reinterpret_cast<const uint32_t*>(
+		contributionBitset.data_ptr<int32_t>());
+  }
+
   if(P != 0)
   {
 	  CudaRasterizer::Rasterizer::renderBackward(
@@ -371,6 +412,7 @@ RenderGaussiansBackwardCUDA(
 		reinterpret_cast<char*>(geomBuffer.contiguous().data_ptr()),
 		reinterpret_cast<char*>(binningBuffer.contiguous().data_ptr()),
 		reinterpret_cast<char*>(imageBuffer.contiguous().data_ptr()),//buffer that contains intermedia results
+		contribution_bitset_ptr,
 		compute_locally.contiguous().data<bool>(),
 		dL_dout_color.contiguous().data<float>(),//gradient of output
 		dL_dmeans2D.contiguous().data<float>(),
@@ -397,6 +439,16 @@ RenderGaussiansBackwardCUDA(
   //TODO: in pytorch, when the reference to a tensor decreases to 0, the memory will be freed.
   //But what will happen to libtorch?
   return std::make_tuple(dL_dmeans2D, dL_dconic_opacity, dL_dcolors);
+}
+
+void FlushDeferredRasterizerTimersCUDA()
+{
+  FlushDeferredRasterizerTimers();
+}
+
+std::size_t DeferredRasterizerTimerCountCUDA()
+{
+  return DeferredRasterizerTimerCount();
 }
 
 /////////////////////////////// Utility tools ///////////////////////////////
@@ -482,6 +534,133 @@ torch::Tensor GetLocal2jIdsBoolCUDA(
 	return local2jIdsBool;
 }
 
+__global__ void getTouchedIdsBoolOpacityAware(
+	int P,
+	int height,
+	int width,
+	int world_size,
+	const float2* means2D,
+	const int* radii,
+	const float4* conic_opacity,
+	const int* dist_global_strategy,
+	bool* touchedIdsBool,
+	bool avoid_pixel_all2all)
+{
+	auto i = cg::this_grid().thread_rank();
+	if (i >= P || radii[i] <= 0)
+		return;
+
+	int2 support_radii;
+	if (!getOpacityAwareSupportRadii(
+			radii[i], conic_opacity[i], support_radii))
+		return;
+
+	uint2 rect_min, rect_max;
+	dim3 tile_grid(
+		(width + BLOCK_X - 1) / BLOCK_X,
+		(height + BLOCK_Y - 1) / BLOCK_Y,
+		1);
+	getAnisotropicRect(
+		means2D[i],
+		support_radii.x,
+		support_radii.y,
+		rect_min,
+		rect_max,
+		tile_grid);
+	if (rect_max.x <= rect_min.x || rect_max.y <= rect_min.y)
+		return;
+
+	const int touched_min_tile_idx = rect_min.y * tile_grid.x + rect_min.x;
+	const int touched_max_tile_idx =
+		(rect_max.y - 1) * tile_grid.x + rect_max.x - 1;
+	if (touched_max_tile_idx < touched_min_tile_idx)
+		return;
+
+	for (int rk = 0; rk < world_size; rk++)
+	{
+		int tile_l = dist_global_strategy[rk];
+		int tile_r = dist_global_strategy[rk + 1];
+		if (avoid_pixel_all2all)
+		{
+			// Preserve the legacy route's exact linearized halo expansion.
+			tile_l -= tile_grid.x + 1;
+			tile_r += tile_grid.x + 1;
+		}
+
+		if (touched_max_tile_idx < tile_l || touched_min_tile_idx >= tile_r)
+			continue;
+		touchedIdsBool[i * world_size + rk] = true;
+	}
+}
+
+torch::Tensor GetLocal2jIdsBoolOpacityAwareCUDA(
+	int image_height,
+	int image_width,
+	int mp_rank,
+	int mp_world_size,
+	const torch::Tensor& means2D,
+	const torch::Tensor& radii,
+	const torch::Tensor& conic_opacity,
+	const torch::Tensor& dist_global_strategy,
+	const pybind11::dict &args)
+{
+	const int P = means2D.size(0);
+	const int H = image_height;
+	const int W = image_width;
+	const bool avoid_pixel_all2all =
+		args["avoid_pixel_all2all"].cast<bool>();
+
+	TORCH_CHECK(means2D.is_cuda(), "means2D must be a CUDA tensor");
+	TORCH_CHECK(radii.is_cuda(), "radii must be a CUDA tensor");
+	TORCH_CHECK(conic_opacity.is_cuda(), "conic_opacity must be a CUDA tensor");
+	TORCH_CHECK(dist_global_strategy.is_cuda(),
+		"dist_global_strategy must be a CUDA tensor");
+	TORCH_CHECK(means2D.device() == radii.device() &&
+		means2D.device() == conic_opacity.device() &&
+		means2D.device() == dist_global_strategy.device(),
+		"opacity-aware route inputs must be on the same CUDA device");
+	TORCH_CHECK(means2D.scalar_type() == at::kFloat &&
+		means2D.dim() == 2 && means2D.size(1) == 2,
+		"means2D must be float32 [P,2]");
+	TORCH_CHECK(radii.scalar_type() == at::kInt && radii.numel() == P,
+		"radii must be int32 [P]");
+	TORCH_CHECK(conic_opacity.scalar_type() == at::kFloat &&
+		conic_opacity.dim() == 2 && conic_opacity.size(0) == P &&
+		conic_opacity.size(1) == 4,
+		"conic_opacity must be float32 [P,4]");
+	TORCH_CHECK(dist_global_strategy.scalar_type() == at::kInt &&
+		dist_global_strategy.numel() == mp_world_size + 1,
+		"dist_global_strategy must be int32 [world_size+1]");
+
+	const torch::Tensor means2D_contiguous = means2D.contiguous();
+	const torch::Tensor radii_contiguous = radii.contiguous();
+	const torch::Tensor conic_opacity_contiguous = conic_opacity.contiguous();
+	const torch::Tensor dist_global_strategy_contiguous =
+		dist_global_strategy.contiguous();
+	torch::Tensor local2jIdsBool = torch::full(
+		{P, mp_world_size}, false, means2D.options().dtype(torch::kBool));
+	if (P > 0)
+	{
+		getTouchedIdsBoolOpacityAware << <
+			(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE,
+			ONE_DIM_BLOCK_SIZE >> >(
+			P,
+			H,
+			W,
+			mp_world_size,
+			reinterpret_cast<const float2*>(
+				means2D_contiguous.data_ptr<float>()),
+			radii_contiguous.data_ptr<int>(),
+			reinterpret_cast<const float4*>(
+				conic_opacity_contiguous.data_ptr<float>()),
+			dist_global_strategy_contiguous.data_ptr<int>(),
+			local2jIdsBool.data_ptr<bool>(),
+			avoid_pixel_all2all);
+	}
+
+	return local2jIdsBool;
+}
+
 
 __global__ void getTouchedIdsBoolAdjustMode6(
 	int P,
@@ -559,6 +738,83 @@ torch::Tensor GetLocal2jIdsBoolAdjustMode6CUDA(
 	);
 
 	return local2jIdsBool;
+}
+
+__global__ void ownerTileRouteSelectRowsBool(
+	int P,
+	int height,
+	int width,
+	int tile_rows,
+	int tile_cols,
+	const float2* means2D,
+	const int* radii,
+	const bool* tile_mask,
+	bool* keep)
+{
+	auto i = cg::this_grid().thread_rank();
+	if (i >= P)
+		return;
+
+	const int radius = radii[i];
+	if (radius <= 0)
+		return;
+
+	dim3 tile_grid((width + BLOCK_X - 1) / BLOCK_X, (height + BLOCK_Y - 1) / BLOCK_Y, 1);
+	uint2 rect_min, rect_max;
+	getRect(means2D[i], radius, rect_min, rect_max, tile_grid);
+
+	const unsigned int x0 = min(rect_min.x, (unsigned int)tile_cols);
+	const unsigned int y0 = min(rect_min.y, (unsigned int)tile_rows);
+	const unsigned int x1 = min(rect_max.x, (unsigned int)tile_cols);
+	const unsigned int y1 = min(rect_max.y, (unsigned int)tile_rows);
+	if (x1 <= x0 || y1 <= y0)
+		return;
+
+	for (unsigned int y = y0; y < y1; ++y)
+	{
+		for (unsigned int x = x0; x < x1; ++x)
+		{
+			if (tile_mask[y * tile_cols + x])
+			{
+				keep[i] = true;
+				return;
+			}
+		}
+	}
+}
+
+torch::Tensor OwnerTileRouteSelectRowsBoolCUDA(
+	int image_height,
+	int image_width,
+	const torch::Tensor& means2D,
+	const torch::Tensor& radii,
+	const torch::Tensor& tile_mask)
+{
+	const int P = means2D.size(0);
+	const int tile_rows = tile_mask.size(0);
+	const int tile_cols = tile_mask.size(1);
+	torch::Tensor keep = torch::full({P}, false, means2D.options().dtype(torch::kBool));
+
+	if (P != 0 && tile_rows > 0 && tile_cols > 0)
+	{
+		torch::Tensor means2D_contig = means2D.contiguous();
+		torch::Tensor radii_contig = radii.contiguous();
+		torch::Tensor tile_mask_contig = tile_mask.contiguous();
+		torch::Tensor keep_contig = keep.contiguous();
+		ownerTileRouteSelectRowsBool << <(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE, ONE_DIM_BLOCK_SIZE >> >(
+			P,
+			image_height,
+			image_width,
+			tile_rows,
+			tile_cols,
+			reinterpret_cast<float2*>(means2D_contig.data<float>()),
+			radii_contig.data<int>(),
+			tile_mask_contig.data<bool>(),
+			keep_contig.data<bool>()
+		);
+	}
+
+	return keep;
 }
 
 

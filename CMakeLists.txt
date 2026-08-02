@@ -28,10 +28,15 @@ add_library(CudaRasterizer
 	cuda_rasterizer/rasterizer_impl.cu
 	cuda_rasterizer/rasterizer_impl.h
 	cuda_rasterizer/rasterizer.h
+	cuda_rasterizer/timers.cu
+	cuda_rasterizer/timers.h
 	cuda_rasterizer/config.h
 )
 
-set_target_properties(CudaRasterizer PROPERTIES CUDA_ARCHITECTURES "70;75;86")
+# H20 is sm_90.  Keep the historical targets for portability, but include the
+# architecture used by this repository's multi-node experiments so CMake
+# builds do not produce an extension with no loadable kernel image.
+set_target_properties(CudaRasterizer PROPERTIES CUDA_ARCHITECTURES "70;75;86;90")
 
 target_include_directories(CudaRasterizer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/cuda_rasterizer)
 target_include_directories(CudaRasterizer PRIVATE third_party/glm ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})

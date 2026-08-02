@@ -59,6 +59,7 @@ namespace FORWARD
 		float* final_T,
 		uint32_t* n_contrib,
 		uint32_t* n_contrib2loss,
+		uint32_t* contribution_bitset,
 		bool* compute_locally,
 		const float* bg_color,
 		float* out_color);

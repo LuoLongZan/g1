@@ -13,6 +13,8 @@
 #include "auxiliary.h"
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
+#include <stdexcept>
+#include <type_traits>
 namespace cg = cooperative_groups;
 
 // Backward pass for conversion of spherical harmonics to RGB for
@@ -395,12 +397,105 @@ __global__ void preprocessCUDA(
 		computeCov3D(idx, scales[idx], scale_modifier, rotations[idx], dL_dcov3D, dL_dscale, dL_drot);
 }
 
+template <bool ACTIVE_INTERSECTION_COMPACTION>
+using CollectedIndex = typename std::conditional<
+	ACTIVE_INTERSECTION_COMPACTION,
+	uint2,
+	int>::type;
+
+template <bool ACTIVE_INTERSECTION_COMPACTION>
+__forceinline__ __device__ void setCollectedIndex(
+	CollectedIndex<ACTIVE_INTERSECTION_COMPACTION>& entry,
+	const int gaussian_id,
+	const uint32_t original_intersection)
+{
+	if constexpr (ACTIVE_INTERSECTION_COMPACTION)
+		entry = make_uint2(
+			static_cast<uint32_t>(gaussian_id), original_intersection);
+	else
+		entry = gaussian_id;
+}
+
+template <bool ACTIVE_INTERSECTION_COMPACTION>
+__forceinline__ __device__ int getCollectedGaussianId(
+	const CollectedIndex<ACTIVE_INTERSECTION_COMPACTION>& entry)
+{
+	if constexpr (ACTIVE_INTERSECTION_COMPACTION)
+		return static_cast<int>(entry.x);
+	else
+		return entry;
+}
+
+template <bool ACTIVE_INTERSECTION_COMPACTION>
+__forceinline__ __device__ uint32_t getCollectedOriginalIntersection(
+	const CollectedIndex<ACTIVE_INTERSECTION_COMPACTION>& entry)
+{
+	if constexpr (ACTIVE_INTERSECTION_COMPACTION)
+		return entry.y;
+	else
+		return 0;
+}
+
+template <uint32_t C, bool ACTIVE_INTERSECTION_COMPACTION, bool BLOCK_REDUCE>
+struct RenderShared;
+
+// Plain and warp-reduced kernels contain exactly the four legacy tile caches.
+// The collected-index element expands from int to uint2 only for compaction.
+template <uint32_t C, bool ACTIVE_INTERSECTION_COMPACTION>
+struct RenderShared<C, ACTIVE_INTERSECTION_COMPACTION, false>
+{
+	CollectedIndex<ACTIVE_INTERSECTION_COMPACTION>
+		collected_index[BLOCK_SIZE];
+	float2 collected_xy[BLOCK_SIZE];
+	float4 collected_conic_opacity[BLOCK_SIZE];
+	float collected_colors[C * BLOCK_SIZE];
+};
+
+// Block reduction alone instantiates its partial-sum caches.  Keeping these
+// members out of the false specialization prevents nvcc from reserving a
+// residual shared-memory region in legacy/plain kernels.
+template <uint32_t C, bool ACTIVE_INTERSECTION_COMPACTION>
+struct RenderShared<C, ACTIVE_INTERSECTION_COMPACTION, true>
+	: RenderShared<C, ACTIVE_INTERSECTION_COMPACTION, false>
+{
+	static constexpr uint32_t WARPS_PER_BLOCK = BLOCK_SIZE / 32;
+	static constexpr uint32_t BATCH_SIZE = WARPS_PER_BLOCK;
+	float block_warp_dcolors[
+		C * BATCH_SIZE * WARPS_PER_BLOCK];
+	float block_warp_dmean_x[BATCH_SIZE * WARPS_PER_BLOCK];
+	float block_warp_dmean_y[BATCH_SIZE * WARPS_PER_BLOCK];
+	float block_warp_dconic_x[BATCH_SIZE * WARPS_PER_BLOCK];
+	float block_warp_dconic_y[BATCH_SIZE * WARPS_PER_BLOCK];
+	float block_warp_dconic_w[BATCH_SIZE * WARPS_PER_BLOCK];
+	float block_warp_dopacity[BATCH_SIZE * WARPS_PER_BLOCK];
+	uint32_t block_warp_contributed[BATCH_SIZE * WARPS_PER_BLOCK];
+};
+
+// Lock the default path to the four historical tile caches.  CUDA 12.8's
+// sm_90 cubin reports an additional toolchain-reserved 1 KiB, but that is not
+// part of this object (the regression test measures both quantities).
+static_assert(
+	sizeof(RenderShared<3, false, false>) == 10240,
+	"inactive render shared state must retain the 10 KiB legacy layout");
+static_assert(
+	sizeof(RenderShared<3, true, false>) == 11264,
+	"active compaction adds exactly one uint32 per tile intersection");
+
 // Backward version of the rendering procedure.
-template <uint32_t C>
+template <
+	uint32_t C,
+	bool USE_CONTRIBUTION_BITSET,
+	bool WARP_REDUCE,
+	bool BLOCK_REDUCE,
+	bool ACTIVE_INTERSECTION_COMPACTION,
+	bool BACKWARD_ACTIVE_INTERSECTION_SKIP>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
 renderCUDA(
 	const uint2* __restrict__ ranges,
 	const uint32_t* __restrict__ point_list,
+	const uint32_t* __restrict__ compact_range_words,
+	const uint32_t* __restrict__ compact_point_list,
+	const uint32_t* __restrict__ original_intersection_ids,
 	int W, int H,
 	const float* __restrict__ bg_color,
 	const float2* __restrict__ points_xy_image,
@@ -408,6 +503,7 @@ renderCUDA(
 	const float* __restrict__ colors,
 	const float* __restrict__ final_Ts,
 	const uint32_t* __restrict__ n_contrib,
+	const uint32_t* __restrict__ contribution_bitset,
 	const bool* __restrict__ compute_locally,
 	const float* __restrict__ dL_dpixels,
 	float3* __restrict__ dL_dmean2D,
@@ -451,7 +547,12 @@ renderCUDA(
 
 	const bool inside = pix.x < W&& pix.y < H;
 	// method 1 and 2
-	const uint2 range = ranges[block_id];
+	const uint2 original_range = ranges[block_id];
+	const uint2 range = ACTIVE_INTERSECTION_COMPACTION
+		? make_uint2(
+			compact_range_words[2 * block_id],
+			compact_range_words[2 * block_id + 1])
+		: original_range;
 	// method 3
 	// const uint2 range = range_this_tile;
 
@@ -464,10 +565,27 @@ renderCUDA(
 	// CUDA kernel errors might be asynchronously reported at some other API call, so the stacktrace below might be incorrect.
 	// For debugging consider passing CUDA_LAUNCH_BLOCKING=1.
 
-	__shared__ int collected_id[BLOCK_SIZE];
-	__shared__ float2 collected_xy[BLOCK_SIZE];
-	__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
-	__shared__ float collected_colors[C * BLOCK_SIZE];
+	__shared__ RenderShared<
+		C,
+		ACTIVE_INTERSECTION_COMPACTION,
+		BLOCK_REDUCE> shared;
+	constexpr uint32_t WARP_SIZE = 32;
+	constexpr uint32_t WARPS_PER_BLOCK = BLOCK_SIZE / WARP_SIZE;
+	constexpr uint32_t WORDS_PER_INTERSECTION = BLOCK_SIZE / WARP_SIZE;
+	constexpr uint32_t BLOCK_REDUCTION_BATCH_SIZE = WARPS_PER_BLOCK;
+	static_assert(
+		BLOCK_SIZE % WARP_SIZE == 0,
+		"block-reduced backward requires complete warps");
+	static_assert(
+		!BACKWARD_ACTIVE_INTERSECTION_SKIP || USE_CONTRIBUTION_BITSET,
+		"backward active-intersection skip requires the contribution bitset");
+	static_assert(
+		!BACKWARD_ACTIVE_INTERSECTION_SKIP ||
+			!ACTIVE_INTERSECTION_COMPACTION,
+		"backward active-intersection skip and global compaction are exclusive");
+	static_assert(
+		!BACKWARD_ACTIVE_INTERSECTION_SKIP || !BLOCK_REDUCE,
+		"backward active-intersection skip does not support block reduction");
 
 	// In the forward, we stored the final value for T, the
 	// product of all (1 - alpha) factors. 
@@ -502,28 +620,409 @@ renderCUDA(
 		const int progress = i * BLOCK_SIZE + block.thread_rank();
 		if (range.x + progress < range.y)
 		{
-			const int coll_id = point_list[range.y - progress - 1];
-			collected_id[block.thread_rank()] = coll_id;
-			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
-			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
-			for (int i = 0; i < C; i++)
-				collected_colors[i * BLOCK_SIZE + block.thread_rank()] = colors[coll_id * C + i];
+			const uint32_t reverse_index = range.y - progress - 1;
+			bool load_intersection = true;
+			if constexpr (BACKWARD_ACTIVE_INTERSECTION_SKIP)
+			{
+				uint32_t active_union = 0;
+#pragma unroll
+				for (uint32_t word = 0; word < WORDS_PER_INTERSECTION; word++)
+					active_union |= contribution_bitset[
+						reverse_index * WORDS_PER_INTERSECTION + word];
+				load_intersection = active_union != 0;
+				if (!load_intersection)
+					setCollectedIndex<ACTIVE_INTERSECTION_COMPACTION>(
+						shared.collected_index[block.thread_rank()],
+						-1,
+						0);
+			}
+
+			if (load_intersection)
+			{
+				const int coll_id = ACTIVE_INTERSECTION_COMPACTION
+					? compact_point_list[reverse_index]
+					: point_list[reverse_index];
+				setCollectedIndex<ACTIVE_INTERSECTION_COMPACTION>(
+					shared.collected_index[block.thread_rank()],
+					coll_id,
+					ACTIVE_INTERSECTION_COMPACTION
+						? original_intersection_ids[reverse_index]
+						: 0);
+				shared.collected_xy[block.thread_rank()] =
+					points_xy_image[coll_id];
+				shared.collected_conic_opacity[block.thread_rank()] =
+					conic_opacity[coll_id];
+				for (int i = 0; i < C; i++)
+					shared.collected_colors[
+						i * BLOCK_SIZE + block.thread_rank()] =
+						colors[coll_id * C + i];
+			}
 		}
 		block.sync();
 
 		// Iterate over Gaussians
-		for (int j = 0; !done && j < min(BLOCK_SIZE, toDo); j++)
+		for (int j = 0; j < min(BLOCK_SIZE, toDo); j++)
 		{
-			// Keep track of current Gaussian ID. Skip, if this one
-			// is behind the last contributor for this pixel.
-			contributor--;
-			if (contributor >= last_contributor)
+			// This sentinel is shared and indexed only by j, so every thread in
+			// the tile takes the same branch.  It must precede the warp path and
+			// every possible block-wide barrier.
+			if constexpr (BACKWARD_ACTIVE_INTERSECTION_SKIP)
+			{
+				if (getCollectedGaussianId<ACTIVE_INTERSECTION_COMPACTION>(
+						shared.collected_index[j]) < 0)
+					continue;
+			}
+
+			if constexpr (WARP_REDUCE || BLOCK_REDUCE)
+			{
+				// Keep every lane on the same Gaussian.  In particular, edge
+				// pixels must not continue before a fixed-warp collective: CUDA
+				// independent thread scheduling does not guarantee that a dynamic
+				// coalesced group reconverges at the same loop iteration.  Invalid
+				// lanes contribute exact zeros through pixel_contributed instead.
+
+				// Every active lane in a warp is visiting the same sorted
+				// tile--Gaussian entry.  Preserve all per-pixel equations and
+				// recurrence updates, then reduce only the nine independent
+				// global gradient increments before issuing atomics.  In block
+				// mode, inactive edge lanes contribute zeros but still take part
+				// in every synchronization and reduction.
+				const uint32_t intersection =
+					ACTIVE_INTERSECTION_COMPACTION
+					? getCollectedOriginalIntersection<
+						ACTIVE_INTERSECTION_COMPACTION>(
+							shared.collected_index[j])
+					: range.y - (i * BLOCK_SIZE + j) - 1;
+				if (!done && !ACTIVE_INTERSECTION_COMPACTION &&
+					!BACKWARD_ACTIVE_INTERSECTION_SKIP)
+					contributor--;
+				bool pixel_contributed = !done &&
+					(ACTIVE_INTERSECTION_COMPACTION ||
+						BACKWARD_ACTIVE_INTERSECTION_SKIP
+					? intersection - original_range.x < last_contributor
+					: contributor < last_contributor);
+				if (USE_CONTRIBUTION_BITSET && pixel_contributed)
+				{
+					const uint32_t thread_rank = block.thread_rank();
+					const uint32_t word = thread_rank / 32;
+					const uint32_t bit = 1u << (thread_rank & 31);
+					pixel_contributed = (contribution_bitset[
+						intersection * (BLOCK_SIZE / 32) + word] & bit) != 0;
+				}
+
+				float local_dcolor[C] = { 0 };
+				float local_dmean_x = 0.0f;
+				float local_dmean_y = 0.0f;
+				float local_dconic_x = 0.0f;
+				float local_dconic_y = 0.0f;
+				float local_dconic_w = 0.0f;
+				float local_dopacity = 0.0f;
+				const int global_id = getCollectedGaussianId<
+					ACTIVE_INTERSECTION_COMPACTION>(
+						shared.collected_index[j]);
+
+				if (pixel_contributed)
+				{
+					const float2 xy = shared.collected_xy[j];
+					const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+					const float4 con_o =
+						shared.collected_conic_opacity[j];
+					const float power = -0.5f *
+						(con_o.x * d.x * d.x + con_o.z * d.y * d.y) -
+						con_o.y * d.x * d.y;
+					if (power > 0.0f)
+						pixel_contributed = false;
+
+					float G = 0.0f;
+					float alpha = 0.0f;
+					if (pixel_contributed)
+					{
+						G = exp(power);
+						alpha = min(0.99f, con_o.w * G);
+						if (alpha < 1.0f / 255.0f)
+							pixel_contributed = false;
+					}
+
+					if (pixel_contributed)
+					{
+						T = T / (1.f - alpha);
+						const float dchannel_dcolor = alpha * T;
+						float dL_dalpha = 0.0f;
+						for (int ch = 0; ch < C; ch++)
+						{
+							const float c =
+								shared.collected_colors[ch * BLOCK_SIZE + j];
+							accum_rec[ch] = last_alpha * last_color[ch] +
+								(1.f - last_alpha) * accum_rec[ch];
+							last_color[ch] = c;
+							const float dL_dchannel = dL_dpixel[ch];
+							dL_dalpha +=
+								(c - accum_rec[ch]) * dL_dchannel;
+							local_dcolor[ch] =
+								dchannel_dcolor * dL_dchannel;
+						}
+						dL_dalpha *= T;
+						last_alpha = alpha;
+
+						float bg_dot_dpixel = 0.0f;
+						for (int ch = 0; ch < C; ch++)
+							bg_dot_dpixel += bg_color[ch] * dL_dpixel[ch];
+						dL_dalpha += (-T_final / (1.f - alpha)) *
+							bg_dot_dpixel;
+
+						const float dL_dG = con_o.w * dL_dalpha;
+						const float gdx = G * d.x;
+						const float gdy = G * d.y;
+						const float dG_ddelx =
+							-gdx * con_o.x - gdy * con_o.y;
+						const float dG_ddely =
+							-gdy * con_o.z - gdx * con_o.y;
+
+						local_dmean_x = dL_dG * dG_ddelx * ddelx_dx;
+						local_dmean_y = dL_dG * dG_ddely * ddely_dy;
+						local_dconic_x = -0.5f * gdx * d.x * dL_dG;
+						local_dconic_y = -0.5f * gdx * d.y * dL_dG;
+						local_dconic_w = -0.5f * gdy * d.y * dL_dG;
+						local_dopacity = G * dL_dalpha;
+					}
+				}
+
+				if constexpr (BLOCK_REDUCE)
+				{
+					// Each warp writes one partial for a batch of Gaussians.
+					// A single block barrier then makes every partial visible, and
+					// the eight warps finalize disjoint entries.  This amortizes
+					// the required barrier pair without changing the per-pixel
+					// recurrence or the one-atomic-set-per-block/Gaussian contract.
+					auto warp = cg::tiled_partition<WARP_SIZE>(block);
+					const uint32_t lane = warp.thread_rank();
+					const uint32_t warp_id =
+						block.thread_rank() / WARP_SIZE;
+					const uint32_t batch_slot =
+						j % BLOCK_REDUCTION_BATCH_SIZE;
+					const uint32_t partial_base =
+						batch_slot * WARPS_PER_BLOCK;
+					const uint32_t contributing_mask = __ballot_sync(
+						0xffffffffu, pixel_contributed);
+
+					for (int ch = 0; ch < C; ch++)
+					{
+						const float sum = cg::reduce(
+							warp, local_dcolor[ch], cg::plus<float>());
+						if (lane == 0)
+							shared.block_warp_dcolors[
+								(batch_slot * C + ch) * WARPS_PER_BLOCK +
+								warp_id] = sum;
+					}
+					const float sum_mean_x = cg::reduce(
+						warp, local_dmean_x, cg::plus<float>());
+					const float sum_mean_y = cg::reduce(
+						warp, local_dmean_y, cg::plus<float>());
+					const float sum_conic_x = cg::reduce(
+						warp, local_dconic_x, cg::plus<float>());
+					const float sum_conic_y = cg::reduce(
+						warp, local_dconic_y, cg::plus<float>());
+					const float sum_conic_w = cg::reduce(
+						warp, local_dconic_w, cg::plus<float>());
+					const float sum_opacity = cg::reduce(
+						warp, local_dopacity, cg::plus<float>());
+					if (lane == 0)
+					{
+						shared.block_warp_dmean_x[partial_base + warp_id] =
+							sum_mean_x;
+						shared.block_warp_dmean_y[partial_base + warp_id] =
+							sum_mean_y;
+						shared.block_warp_dconic_x[partial_base + warp_id] =
+							sum_conic_x;
+						shared.block_warp_dconic_y[partial_base + warp_id] =
+							sum_conic_y;
+						shared.block_warp_dconic_w[partial_base + warp_id] =
+							sum_conic_w;
+						shared.block_warp_dopacity[partial_base + warp_id] =
+							sum_opacity;
+						shared.block_warp_contributed[
+							partial_base + warp_id] =
+							contributing_mask != 0;
+					}
+
+					const int gaussian_count = min(BLOCK_SIZE, toDo);
+					const bool flush_batch =
+						batch_slot + 1 == BLOCK_REDUCTION_BATCH_SIZE ||
+						j + 1 == gaussian_count;
+					if (flush_batch)
+					{
+						block.sync();
+						const uint32_t batch_count = batch_slot + 1;
+						for (uint32_t output_slot = warp_id;
+							output_slot < batch_count;
+							output_slot += WARPS_PER_BLOCK)
+						{
+							const uint32_t output_base =
+								output_slot * WARPS_PER_BLOCK;
+							const int batch_start =
+								j - static_cast<int>(batch_slot);
+							const int target_global_id =
+								getCollectedGaussianId<
+									ACTIVE_INTERSECTION_COMPACTION>(
+										shared.collected_index[
+											batch_start +
+											static_cast<int>(output_slot)]);
+							bool block_contributed = false;
+							if (lane == 0)
+							{
+								for (uint32_t source_warp = 0;
+									source_warp < WARPS_PER_BLOCK;
+									source_warp++)
+								{
+									block_contributed |=
+										shared.block_warp_contributed[
+											output_base + source_warp] != 0;
+								}
+							}
+
+							for (int ch = 0; ch < C; ch++)
+							{
+								float sum = lane < WARPS_PER_BLOCK
+									? shared.block_warp_dcolors[
+										(output_slot * C + ch) *
+											WARPS_PER_BLOCK + lane]
+									: 0.0f;
+								sum = cg::reduce(warp, sum, cg::plus<float>());
+								if (lane == 0 && block_contributed)
+									atomicAdd(
+										&dL_dcolors[target_global_id * C + ch],
+										sum);
+							}
+
+							float block_sum_mean_x = lane < WARPS_PER_BLOCK
+								? shared.block_warp_dmean_x[output_base + lane] : 0.0f;
+							float block_sum_mean_y = lane < WARPS_PER_BLOCK
+								? shared.block_warp_dmean_y[output_base + lane] : 0.0f;
+							float block_sum_conic_x = lane < WARPS_PER_BLOCK
+								? shared.block_warp_dconic_x[output_base + lane] : 0.0f;
+							float block_sum_conic_y = lane < WARPS_PER_BLOCK
+								? shared.block_warp_dconic_y[output_base + lane] : 0.0f;
+							float block_sum_conic_w = lane < WARPS_PER_BLOCK
+								? shared.block_warp_dconic_w[output_base + lane] : 0.0f;
+							float block_sum_opacity = lane < WARPS_PER_BLOCK
+								? shared.block_warp_dopacity[output_base + lane] : 0.0f;
+							block_sum_mean_x = cg::reduce(
+								warp, block_sum_mean_x, cg::plus<float>());
+							block_sum_mean_y = cg::reduce(
+								warp, block_sum_mean_y, cg::plus<float>());
+							block_sum_conic_x = cg::reduce(
+								warp, block_sum_conic_x, cg::plus<float>());
+							block_sum_conic_y = cg::reduce(
+								warp, block_sum_conic_y, cg::plus<float>());
+							block_sum_conic_w = cg::reduce(
+								warp, block_sum_conic_w, cg::plus<float>());
+							block_sum_opacity = cg::reduce(
+								warp, block_sum_opacity, cg::plus<float>());
+							if (lane == 0 && block_contributed)
+							{
+								atomicAdd(
+									&dL_dmean2D[target_global_id].x,
+									block_sum_mean_x);
+								atomicAdd(
+									&dL_dmean2D[target_global_id].y,
+									block_sum_mean_y);
+								atomicAdd(
+									&dL_dconic2D[target_global_id].x,
+									block_sum_conic_x);
+								atomicAdd(
+									&dL_dconic2D[target_global_id].y,
+									block_sum_conic_y);
+								atomicAdd(
+									&dL_dconic2D[target_global_id].w,
+									block_sum_conic_w);
+								atomicAdd(
+									&dL_dopacity[target_global_id],
+									block_sum_opacity);
+							}
+						}
+						// No warp may reuse this shared batch until
+						// every output warp has consumed its partial sums.
+						block.sync();
+					}
+				}
+				else
+				{
+					auto warp = cg::tiled_partition<WARP_SIZE>(block);
+					if (!warp.any(pixel_contributed))
+						continue;
+					for (int ch = 0; ch < C; ch++)
+					{
+						const float sum = cg::reduce(
+							warp, local_dcolor[ch], cg::plus<float>());
+						if (warp.thread_rank() == 0)
+							atomicAdd(&dL_dcolors[global_id * C + ch], sum);
+					}
+					const float sum_mean_x = cg::reduce(
+						warp, local_dmean_x, cg::plus<float>());
+					const float sum_mean_y = cg::reduce(
+						warp, local_dmean_y, cg::plus<float>());
+					const float sum_conic_x = cg::reduce(
+						warp, local_dconic_x, cg::plus<float>());
+					const float sum_conic_y = cg::reduce(
+						warp, local_dconic_y, cg::plus<float>());
+					const float sum_conic_w = cg::reduce(
+						warp, local_dconic_w, cg::plus<float>());
+					const float sum_opacity = cg::reduce(
+						warp, local_dopacity, cg::plus<float>());
+					if (warp.thread_rank() == 0)
+					{
+						atomicAdd(&dL_dmean2D[global_id].x, sum_mean_x);
+						atomicAdd(&dL_dmean2D[global_id].y, sum_mean_y);
+						atomicAdd(&dL_dconic2D[global_id].x, sum_conic_x);
+						atomicAdd(&dL_dconic2D[global_id].y, sum_conic_y);
+						atomicAdd(&dL_dconic2D[global_id].w, sum_conic_w);
+						atomicAdd(&dL_dopacity[global_id], sum_opacity);
+					}
+				}
+				continue;
+			}
+
+			if (done)
 				continue;
 
+			// Keep track of current Gaussian ID. Skip, if this one
+			// is behind the last contributor for this pixel.
+			const uint32_t intersection = ACTIVE_INTERSECTION_COMPACTION
+				? getCollectedOriginalIntersection<
+					ACTIVE_INTERSECTION_COMPACTION>(
+						shared.collected_index[j])
+				: range.y - (i * BLOCK_SIZE + j) - 1;
+			if (ACTIVE_INTERSECTION_COMPACTION ||
+				BACKWARD_ACTIVE_INTERSECTION_SKIP)
+			{
+				if (intersection - original_range.x >= last_contributor)
+					continue;
+			}
+			else
+			{
+				contributor--;
+				if (contributor >= last_contributor)
+					continue;
+			}
+
+			// Test the exact forward contribution bit before reloading the
+			// Gaussian's floating-point state or evaluating power/exp.  The
+			// reverse point-list position below is the same sorted
+			// tile--Gaussian intersection used by the forward kernel.
+			if (USE_CONTRIBUTION_BITSET)
+			{
+				const uint32_t thread_rank = block.thread_rank();
+				const uint32_t word = thread_rank / 32;
+				const uint32_t bit = 1u << (thread_rank & 31);
+				if ((contribution_bitset[
+						intersection * (BLOCK_SIZE / 32) + word] & bit) == 0)
+					continue;
+			}
+
 			// Compute blending values, as before.
-			const float2 xy = collected_xy[j];
+			const float2 xy = shared.collected_xy[j];
 			const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
-			const float4 con_o = collected_conic_opacity[j];
+			const float4 con_o = shared.collected_conic_opacity[j];
 			const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
 			if (power > 0.0f)
 				continue;
@@ -540,10 +1039,11 @@ renderCUDA(
 			// gradients w.r.t. alpha (blending factor for a Gaussian/pixel
 			// pair).
 			float dL_dalpha = 0.0f;
-			const int global_id = collected_id[j];
+			const int global_id = getCollectedGaussianId<
+				ACTIVE_INTERSECTION_COMPACTION>(shared.collected_index[j]);
 			for (int ch = 0; ch < C; ch++)
 			{
-				const float c = collected_colors[ch * BLOCK_SIZE + j];
+				const float c = shared.collected_colors[ch * BLOCK_SIZE + j];
 				// Update last color (to be used in the next iteration)
 				accum_rec[ch] = last_alpha * last_color[ch] + (1.f - last_alpha) * accum_rec[ch];
 				last_color[ch] = c;
@@ -654,10 +1154,19 @@ void BACKWARD::preprocess(
 		dL_drot);
 }
 
-void BACKWARD::render(
+template <
+	bool USE_CONTRIBUTION_BITSET,
+	bool WARP_REDUCE,
+	bool BLOCK_REDUCE,
+	bool ACTIVE_INTERSECTION_COMPACTION,
+	bool BACKWARD_ACTIVE_INTERSECTION_SKIP>
+void launchRenderCUDA(
 	const dim3 grid, const dim3 block,
 	const uint2* ranges,
 	const uint32_t* point_list,
+	const uint32_t* compact_range_words,
+	const uint32_t* compact_point_list,
+	const uint32_t* original_intersection_ids,
 	int W, int H,
 	const float* bg_color,
 	const float2* means2D,
@@ -665,6 +1174,7 @@ void BACKWARD::render(
 	const float* colors,
 	const float* final_Ts,
 	const uint32_t* n_contrib,
+	const uint32_t* contribution_bitset,
 	const bool* compute_locally,
 	const float* dL_dpixels,
 	float3* dL_dmean2D,
@@ -672,21 +1182,107 @@ void BACKWARD::render(
 	float* dL_dopacity,
 	float* dL_dcolors)
 {
-	renderCUDA<NUM_CHANNELS> << <grid, block >> >(
-		ranges,
-		point_list,
-		W, H,
-		bg_color,
-		means2D,
-		conic_opacity,
-		colors,
-		final_Ts,
-		n_contrib,
-		compute_locally,
-		dL_dpixels,
-		dL_dmean2D,
-		dL_dconic2D,
-		dL_dopacity,
-		dL_dcolors
-		);
+	renderCUDA<
+		NUM_CHANNELS,
+		USE_CONTRIBUTION_BITSET,
+		WARP_REDUCE,
+		BLOCK_REDUCE,
+		ACTIVE_INTERSECTION_COMPACTION,
+		BACKWARD_ACTIVE_INTERSECTION_SKIP><<<grid, block>>>(
+			ranges,
+			point_list,
+			compact_range_words,
+			compact_point_list,
+			original_intersection_ids,
+			W, H,
+			bg_color,
+			means2D,
+			conic_opacity,
+			colors,
+			final_Ts,
+			n_contrib,
+			contribution_bitset,
+			compute_locally,
+			dL_dpixels,
+			dL_dmean2D,
+			dL_dconic2D,
+			dL_dopacity,
+			dL_dcolors);
+}
+
+void BACKWARD::render(
+	const dim3 grid, const dim3 block,
+	const uint2* ranges,
+	const uint32_t* point_list,
+	const uint32_t* compact_range_words,
+	const uint32_t* compact_point_list,
+	const uint32_t* original_intersection_ids,
+	int W, int H,
+	const float* bg_color,
+	const float2* means2D,
+	const float4* conic_opacity,
+	const float* colors,
+	const float* final_Ts,
+	const uint32_t* n_contrib,
+	const uint32_t* contribution_bitset,
+	const bool* compute_locally,
+	const float* dL_dpixels,
+	float3* dL_dmean2D,
+	float4* dL_dconic2D,
+	float* dL_dopacity,
+	float* dL_dcolors,
+	bool warp_reduce,
+	bool block_reduce,
+	bool active_intersection_compaction,
+	bool backward_active_intersection_skip)
+{
+	if (warp_reduce && block_reduce)
+		throw std::runtime_error(
+			"rasterizer warp and block backward reduction are mutually exclusive");
+	if (active_intersection_compaction && contribution_bitset == nullptr)
+		throw std::runtime_error(
+			"active intersection compaction requires a contribution bitset");
+	if (backward_active_intersection_skip && contribution_bitset == nullptr)
+		throw std::runtime_error(
+			"backward active intersection skip requires a contribution bitset");
+	if (backward_active_intersection_skip && active_intersection_compaction)
+		throw std::runtime_error(
+			"backward active intersection skip and active intersection "
+			"compaction are mutually exclusive");
+	if (backward_active_intersection_skip && block_reduce)
+		throw std::runtime_error(
+			"backward active intersection skip does not support block reduction");
+
+#define LAUNCH_RENDER(USE_BITSET, WARP, BLOCK, ACTIVE, BACKWARD_SKIP) \
+	launchRenderCUDA<USE_BITSET, WARP, BLOCK, ACTIVE, BACKWARD_SKIP>( \
+		grid, block, ranges, point_list, compact_range_words, \
+		compact_point_list, original_intersection_ids, W, H, bg_color, \
+		means2D, conic_opacity, colors, final_Ts, n_contrib, \
+		contribution_bitset, compute_locally, dL_dpixels, dL_dmean2D, \
+		dL_dconic2D, dL_dopacity, dL_dcolors)
+
+	if (active_intersection_compaction && block_reduce)
+		LAUNCH_RENDER(true, false, true, true, false);
+	else if (active_intersection_compaction && warp_reduce)
+		LAUNCH_RENDER(true, true, false, true, false);
+	else if (active_intersection_compaction)
+		LAUNCH_RENDER(true, false, false, true, false);
+	else if (backward_active_intersection_skip && warp_reduce)
+		LAUNCH_RENDER(true, true, false, false, true);
+	else if (backward_active_intersection_skip)
+		LAUNCH_RENDER(true, false, false, false, true);
+	else if (contribution_bitset != nullptr && block_reduce)
+		LAUNCH_RENDER(true, false, true, false, false);
+	else if (block_reduce)
+		LAUNCH_RENDER(false, false, true, false, false);
+	else if (contribution_bitset != nullptr && warp_reduce)
+		LAUNCH_RENDER(true, true, false, false, false);
+	else if (contribution_bitset != nullptr)
+		LAUNCH_RENDER(true, false, false, false, false);
+	else if (warp_reduce)
+		LAUNCH_RENDER(false, true, false, false, false);
+	else
+		LAUNCH_RENDER(false, false, false, false, false);
+
+#undef LAUNCH_RENDER
 }

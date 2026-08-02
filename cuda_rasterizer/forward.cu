@@ -11,7 +11,6 @@
 
 #include "forward.h"
 #include "auxiliary.h"
-#include "timers.cu"
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 namespace cg = cooperative_groups;
@@ -260,7 +259,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
 // Main rasterization method. Collaboratively works on one tile per
 // block, each thread treats one pixel. Alternates between fetching 
 // and rasterizing data.
-template <uint32_t CHANNELS>
+template <uint32_t CHANNELS, bool RECORD_CONTRIBUTIONS>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
 renderCUDA(
 	const uint2* __restrict__ ranges,
@@ -272,6 +271,7 @@ renderCUDA(
 	float* __restrict__ final_T,
 	uint32_t* __restrict__ n_contrib,
 	uint32_t* __restrict__ n_contrib2loss,
+	uint32_t* __restrict__ contribution_bitset,
 	bool* __restrict__ compute_locally,
 	const float* __restrict__ bg_color,
 	float* __restrict__ out_color)
@@ -386,6 +386,34 @@ renderCUDA(
 				continue;
 			}
 
+			// One sorted point-list entry is one tile--Gaussian intersection.
+			// The 256 tile pixels map exactly to eight 32-bit words.  All
+			// Volta+ independent thread scheduling may bring multiple divergent
+			// cohorts from one warp to this branch separately.  Each cohort elects
+			// one lane and atomically unions its mask, preventing a later cohort
+			// from overwriting contribution bits recorded by an earlier one.  The
+			// buffer is zero-initialized, covering rejected pixels, edge lanes,
+			// and intersections skipped after an entire block terminates early.
+			if (RECORD_CONTRIBUTIONS)
+			{
+				const uint32_t intersection = range.x + i * BLOCK_SIZE + j;
+				const uint32_t participants = __activemask();
+				// ITS can place lanes from different dynamic loop iterations at
+				// this same static PC.  Partition participants by their actual
+				// intersection ordinal before electing a writer.
+				const uint32_t peers = __match_any_sync(
+					participants, intersection);
+				const uint32_t lane = block.thread_rank() & (warpSize - 1);
+				if (lane == (__ffs(peers) - 1))
+				{
+					const uint32_t word = block.thread_rank() / warpSize;
+					atomicOr(
+						&contribution_bitset[
+							intersection * (BLOCK_SIZE / 32) + word],
+						peers);
+				}
+			}
+
 			thread_n_contrib2loss++;
 
 			// Eq. (3) from 3D Gaussian splatting paper.
@@ -423,23 +451,45 @@ void FORWARD::render(
 	float* final_T,
 	uint32_t* n_contrib,
 	uint32_t* n_contrib2loss,
+	uint32_t* contribution_bitset,
 	bool* compute_locally,
 	const float* bg_color,
 	float* out_color)
 {
-	renderCUDA<NUM_CHANNELS> << <grid, block >> > (
-		ranges,
-		point_list,
-		W, H,
-		means2D,
-		colors,
-		conic_opacity,
-		final_T,
-		n_contrib,
-		n_contrib2loss,
-		compute_locally,
-		bg_color,
-		out_color);
+	if (contribution_bitset != nullptr)
+	{
+		renderCUDA<NUM_CHANNELS, true> << <grid, block >> > (
+			ranges,
+			point_list,
+			W, H,
+			means2D,
+			colors,
+			conic_opacity,
+			final_T,
+			n_contrib,
+			n_contrib2loss,
+			contribution_bitset,
+			compute_locally,
+			bg_color,
+			out_color);
+	}
+	else
+	{
+		renderCUDA<NUM_CHANNELS, false> << <grid, block >> > (
+			ranges,
+			point_list,
+			W, H,
+			means2D,
+			colors,
+			conic_opacity,
+			final_T,
+			n_contrib,
+			n_contrib2loss,
+			nullptr,
+			compute_locally,
+			bg_color,
+			out_color);
+	}
 }
 
 void FORWARD::preprocess(int P, int D, int M,

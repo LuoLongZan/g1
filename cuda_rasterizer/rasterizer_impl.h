@@ -39,8 +39,17 @@ namespace CudaRasterizer
 		float* rgb;
 		uint32_t* point_offsets;
 		uint32_t* tiles_touched;
+		int2* support_radii;
+		float* support_q_safe;
+		int2* support_polytope_projection_bounds;
 
-		static GeometryState fromChunk(char*& chunk, size_t P, bool sep_rendering);
+		static GeometryState fromChunk(
+			char*& chunk,
+			size_t P,
+			bool sep_rendering = false,
+			bool allocate_support_radii = false,
+			bool allocate_support_q_safe = false,
+			int support_polytope_direction_count = 0);
 	};
 
 	struct ImageState

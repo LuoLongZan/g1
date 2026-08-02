@@ -27,8 +27,20 @@ setup(
             "cuda_rasterizer/timers.cu",
             "rasterize_points.cu",
             "ext.cpp"],
-            headers=[
-                "config.h"
+            # ``headers`` is not a setuptools Extension option and was ignored,
+            # which let config/header-only changes reuse stale CUDA objects.
+            # Declare the real source dependencies so incremental builds notice
+            # every native interface and kernel-configuration edit.
+            depends=[
+                "cuda_rasterizer/auxiliary.h",
+                "cuda_rasterizer/backward.h",
+                "cuda_rasterizer/config.h",
+                "cuda_rasterizer/exact_support.h",
+                "cuda_rasterizer/forward.h",
+                "cuda_rasterizer/rasterizer.h",
+                "cuda_rasterizer/rasterizer_impl.h",
+                "cuda_rasterizer/timers.h",
+                "rasterize_points.h",
             ],
             extra_compile_args={"nvcc": ["-I" + os.path.join(os.path.dirname(os.path.abspath(__file__)), "third_party/glm/")]})
         ],

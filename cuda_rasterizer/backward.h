@@ -24,6 +24,9 @@ namespace BACKWARD
 		const dim3 grid, dim3 block,
 		const uint2* ranges,
 		const uint32_t* point_list,
+		const uint32_t* compact_range_words,
+		const uint32_t* compact_point_list,
+		const uint32_t* original_intersection_ids,
 		int W, int H,
 		const float* bg_color,
 		const float2* means2D,
@@ -31,12 +34,17 @@ namespace BACKWARD
 		const float* colors,
 		const float* final_Ts,
 		const uint32_t* n_contrib,
+		const uint32_t* contribution_bitset,
 		const bool* compute_locally,
 		const float* dL_dpixels,
 		float3* dL_dmean2D,
 		float4* dL_dconic2D,
 		float* dL_dopacity,
-		float* dL_dcolors);
+		float* dL_dcolors,
+		bool warp_reduce,
+		bool block_reduce,
+		bool active_intersection_compaction,
+		bool backward_active_intersection_skip);
 
 	void preprocess(
 		int P, int D, int M,

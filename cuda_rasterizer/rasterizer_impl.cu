@@ -10,7 +10,7 @@
  */
 
 #include "rasterizer_impl.h"
-#include "timers.cu"
+#include "timers.h"
 #include <iostream>
 #include <fstream>
 #include <algorithm>
@@ -31,6 +31,7 @@
 namespace cg = cooperative_groups;
 
 #include "auxiliary.h"
+#include "exact_support.h"
 #include "forward.h"
 #include "backward.h"
 
@@ -116,6 +117,272 @@ __global__ void duplicateWithKeys(
 	}
 }
 
+// Opt-in opacity-aware variant.  The legacy duplicateWithKeys kernel above is
+// intentionally retained as the complete default path.
+__global__ void duplicateWithKeysOpacityAware(
+	int P,
+	const float2* points_xy,
+	const float* depths,
+	const uint32_t* offsets,
+	uint64_t* gaussian_keys_unsorted,
+	uint32_t* gaussian_values_unsorted,
+	int* radii,
+	const int2* support_radii,
+	bool* compute_locally,
+	dim3 grid)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	if (radii[idx] > 0)
+	{
+		const int2 support_radius = support_radii[idx];
+		if (support_radius.x <= 0 || support_radius.y <= 0)
+			return;
+
+		uint2 rect_min, rect_max;
+		getAnisotropicRect(
+			points_xy[idx],
+			support_radius.x,
+			support_radius.y,
+			rect_min,
+			rect_max,
+			grid);
+
+		uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
+		for (int y = rect_min.y; y < rect_max.y; y++)
+		{
+			for (int x = rect_min.x; x < rect_max.x; x++)
+			if (compute_locally[y * grid.x + x])
+			{
+				uint64_t key = y * grid.x + x;
+				key <<= 32;
+				key |= *((uint32_t*)&depths[idx]);
+				gaussian_keys_unsorted[off] = key;
+				gaussian_values_unsorted[off] = idx;
+				off++;
+			}
+		}
+	}
+}
+
+// Linear-strip refinement of the opacity-aware AABB.  Projection bounds were
+// cached by the count kernel; count and emit use the same integer predicate.
+template <int NUM_DIRECTIONS>
+__global__ void duplicateWithKeysOpacityAwarePolytope(
+	int P,
+	const float2* points_xy,
+	const float* depths,
+	const uint32_t* offsets,
+	uint64_t* gaussian_keys_unsorted,
+	uint32_t* gaussian_values_unsorted,
+	int* radii,
+	const int2* support_radii,
+	const int2* support_polytope_projection_bounds,
+	bool* compute_locally,
+	dim3 grid,
+	int width,
+	int height)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	if (radii[idx] > 0)
+	{
+		const int2 support_radius = support_radii[idx];
+		if (support_radius.x <= 0 || support_radius.y <= 0)
+			return;
+
+		uint2 rect_min, rect_max;
+		getAnisotropicRect(
+			points_xy[idx],
+			support_radius.x,
+			support_radius.y,
+			rect_min,
+			rect_max,
+			grid);
+		const int2* projection_bounds =
+			support_polytope_projection_bounds +
+			static_cast<size_t>(idx) * NUM_DIRECTIONS;
+
+		uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
+		for (int y = rect_min.y; y < rect_max.y; y++)
+		{
+			for (int x = rect_min.x; x < rect_max.x; x++)
+			if (compute_locally[y * grid.x + x] &&
+				tileMayIntersectOpacitySupportPolytope<NUM_DIRECTIONS>(
+					projection_bounds,
+					x,
+					y,
+					width,
+					height))
+			{
+				uint64_t key = y * grid.x + x;
+				key <<= 32;
+				key |= *((uint32_t*)&depths[idx]);
+				gaussian_keys_unsorted[off] = key;
+				gaussian_values_unsorted[off] = idx;
+				off++;
+			}
+		}
+	}
+}
+
+// Second-stage opt-in: retain the opacity-aware AABB, then reject only tiles
+// whose complete valid-pixel rectangle is proven outside the guarded ellipse.
+__global__ void duplicateWithKeysOpacityAwareExact(
+	int P,
+	const float2* points_xy,
+	const float* depths,
+	const uint32_t* offsets,
+	uint64_t* gaussian_keys_unsorted,
+	uint32_t* gaussian_values_unsorted,
+	int* radii,
+	const float4* conic_opacity,
+	const int2* support_radii,
+	const float* support_q_safe,
+	const int2* support_polytope_projection_bounds,
+	const int support_polytope_direction_count,
+	bool* compute_locally,
+	dim3 grid,
+	int width,
+	int height)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	if (radii[idx] > 0)
+	{
+		const int2 support_radius = support_radii[idx];
+		if (support_radius.x <= 0 || support_radius.y <= 0)
+			return;
+
+		uint2 rect_min, rect_max;
+		getAnisotropicRect(
+			points_xy[idx],
+			support_radius.x,
+			support_radius.y,
+			rect_min,
+			rect_max,
+			grid);
+		const int2* projection_bounds =
+			support_polytope_direction_count > 0
+			? support_polytope_projection_bounds +
+				static_cast<size_t>(idx) * support_polytope_direction_count
+			: nullptr;
+
+		uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
+		for (int y = rect_min.y; y < rect_max.y; y++)
+		{
+			for (int x = rect_min.x; x < rect_max.x; x++)
+			if (compute_locally[y * grid.x + x] &&
+				tileMayIntersectOpacitySupport(
+					points_xy[idx],
+					conic_opacity[idx],
+					support_q_safe[idx],
+					x,
+					y,
+					width,
+					height) &&
+				tileMayIntersectOpacitySupportPolytope(
+					projection_bounds,
+					support_polytope_direction_count,
+					x,
+					y,
+					width,
+					height))
+			{
+				uint64_t key = y * grid.x + x;
+				key <<= 32;
+				key |= *((uint32_t*)&depths[idx]);
+				gaussian_keys_unsorted[off] = key;
+				gaussian_values_unsorted[off] = idx;
+				off++;
+			}
+		}
+	}
+}
+
+__global__ void duplicateWithKeysOpacityAwareRowSpan(
+	int P,
+	const float2* points_xy,
+	const float* depths,
+	const uint32_t* offsets,
+	uint64_t* gaussian_keys_unsorted,
+	uint32_t* gaussian_values_unsorted,
+	int* radii,
+	const float4* conic_opacity,
+	const int2* support_radii,
+	const float* support_q_safe,
+	const int2* support_polytope_projection_bounds,
+	const int support_polytope_direction_count,
+	bool* compute_locally,
+	dim3 grid,
+	int width,
+	int height)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	if (radii[idx] > 0)
+	{
+		const int2 support_radius = support_radii[idx];
+		if (support_radius.x <= 0 || support_radius.y <= 0)
+			return;
+
+		uint2 rect_min, rect_max;
+		getAnisotropicRect(
+			points_xy[idx],
+			support_radius.x,
+			support_radius.y,
+			rect_min,
+			rect_max,
+			grid);
+		const OpacitySupportRowSpanState span_state =
+			makeOpacitySupportRowSpanState(
+				conic_opacity[idx], support_q_safe[idx]);
+		const int2* projection_bounds =
+			support_polytope_direction_count > 0
+			? support_polytope_projection_bounds +
+				static_cast<size_t>(idx) * support_polytope_direction_count
+			: nullptr;
+
+		uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
+		for (int y = rect_min.y; y < rect_max.y; y++)
+		{
+			const int2 x_span = getOpacitySupportRowTileSpan(
+				span_state,
+				points_xy[idx],
+				y,
+				rect_min.x,
+				rect_max.x,
+				width,
+				height);
+			for (int x = x_span.x; x < x_span.y; x++)
+			if (compute_locally[y * grid.x + x] &&
+				tileMayIntersectOpacitySupportPolytope(
+					projection_bounds,
+					support_polytope_direction_count,
+					x,
+					y,
+					width,
+					height))
+			{
+				uint64_t key = y * grid.x + x;
+				key <<= 32;
+				key |= *((uint32_t*)&depths[idx]);
+				gaussian_keys_unsorted[off] = key;
+				gaussian_values_unsorted[off] = idx;
+				off++;
+			}
+		}
+	}
+}
+
 // Check keys to see if it is at the start/end of one tile's range in 
 // the full sorted list. If yes, write start/end of this tile. 
 // Run once per instanced (duplicated) Gaussian ID.
@@ -143,6 +410,75 @@ __global__ void identifyTileRanges(int L, uint64_t* point_list_keys, uint2* rang
 		ranges[currtile].y = L;
 }
 
+// One block per tile stably removes sorted tile--Gaussian intersections that
+// did not contribute to any of the tile's pixels.  Each tile writes back into
+// the start of its own original range, so no global prefix sum or host readback
+// is required and holes between compact tile ranges are harmless.
+__global__ void compactActiveIntersections(
+	int tile_count,
+	const uint2* __restrict__ ranges,
+	const uint32_t* __restrict__ point_list,
+	const uint32_t* __restrict__ contribution_bitset,
+	uint32_t* __restrict__ compact_point_list,
+	uint32_t* __restrict__ original_intersection_ids,
+	uint32_t* __restrict__ compact_range_words)
+{
+	const uint32_t tile_id = blockIdx.x;
+	if (tile_id >= static_cast<uint32_t>(tile_count))
+		return;
+
+	using BlockScan = cub::BlockScan<uint32_t, BLOCK_SIZE>;
+	__shared__ typename BlockScan::TempStorage scan_storage;
+	__shared__ uint32_t output_count;
+	if (threadIdx.x == 0)
+		output_count = 0;
+	__syncthreads();
+
+	const uint2 range = ranges[tile_id];
+	for (uint32_t chunk_start = range.x;
+		chunk_start < range.y;
+		chunk_start += BLOCK_SIZE)
+	{
+		const uint32_t intersection = chunk_start + threadIdx.x;
+		uint32_t active = 0;
+		if (intersection < range.y)
+		{
+#pragma unroll
+			for (int word = 0; word < BLOCK_SIZE / 32; word++)
+				active |= contribution_bitset[
+					intersection * (BLOCK_SIZE / 32) + word];
+			active = active != 0;
+		}
+
+		uint32_t local_prefix = 0;
+		uint32_t chunk_count = 0;
+		BlockScan(scan_storage).ExclusiveSum(
+			active, local_prefix, chunk_count);
+		__syncthreads();
+
+		const uint32_t output_base = output_count;
+		if (active)
+		{
+			const uint32_t output =
+				range.x + output_base + local_prefix;
+			compact_point_list[output] = point_list[intersection];
+			original_intersection_ids[output] = intersection;
+		}
+		__syncthreads();
+		if (threadIdx.x == 0)
+			output_count = output_base + chunk_count;
+		// CUB requires a barrier before reusing scan_storage, and the next
+		// chunk must observe the updated output base.
+		__syncthreads();
+	}
+
+	if (threadIdx.x == 0)
+	{
+		compact_range_words[2 * tile_id] = range.x;
+		compact_range_words[2 * tile_id + 1] = range.x + output_count;
+	}
+}
+
 // Mark Gaussians as visible/invisible, based on view frustum testing
 void CudaRasterizer::Rasterizer::markVisible(
 	int P,
@@ -158,7 +494,13 @@ void CudaRasterizer::Rasterizer::markVisible(
 		present);
 }
 
-CudaRasterizer::GeometryState CudaRasterizer::GeometryState::fromChunk(char*& chunk, size_t P, bool sep_rendering=false)
+CudaRasterizer::GeometryState CudaRasterizer::GeometryState::fromChunk(
+	char*& chunk,
+	size_t P,
+	bool sep_rendering,
+	bool allocate_support_radii,
+	bool allocate_support_q_safe,
+	int support_polytope_direction_count)
 {
 	GeometryState geom;
 	if (!sep_rendering)
@@ -172,6 +514,19 @@ CudaRasterizer::GeometryState CudaRasterizer::GeometryState::fromChunk(char*& ch
 		obtain(chunk, geom.rgb, P * 3, 128);
 	}
 	obtain(chunk, geom.tiles_touched, P, 128);
+	geom.support_radii = nullptr;
+	if (allocate_support_radii)
+		obtain(chunk, geom.support_radii, P, 128);
+	geom.support_q_safe = nullptr;
+	if (allocate_support_q_safe)
+		obtain(chunk, geom.support_q_safe, P, 128);
+	geom.support_polytope_projection_bounds = nullptr;
+	if (support_polytope_direction_count > 0)
+		obtain(
+			chunk,
+			geom.support_polytope_projection_bounds,
+			P * static_cast<size_t>(support_polytope_direction_count),
+			128);
 	cub::DeviceScan::InclusiveSum(nullptr, geom.scan_size, geom.tiles_touched, geom.tiles_touched, P);
 	// no work is done and the required allocation size is returned in geom.scan_size.
 	obtain(chunk, geom.scanning_space, geom.scan_size, 128);
@@ -287,6 +642,310 @@ __global__ void updateTileTouched(
 	tiles_touched[idx] = cnt;
 }
 
+// Opt-in companion to duplicateWithKeysOpacityAware.  Both kernels call the
+// same rectangle helper so the prefix-sum allocation and emitted pair count
+// remain identical.
+__global__ void updateTileTouchedOpacityAware(
+	const int P,
+	const dim3 tile_grid,
+	int* radii,
+	float2* means2D,
+	const float4* conic_opacity,
+	uint32_t* tiles_touched,
+	int2* support_radii,
+	bool* compute_locally)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	uint32_t cnt = 0;
+	int2 support_radius = {0, 0};
+	if (radii[idx] > 0)
+	{
+		uint2 rect_min, rect_max;
+		if (getOpacityAwareSupportRadii(
+				radii[idx],
+				conic_opacity[idx],
+				support_radius))
+		{
+			getAnisotropicRect(
+				means2D[idx],
+				support_radius.x,
+				support_radius.y,
+				rect_min,
+				rect_max,
+				tile_grid);
+			for (int y = rect_min.y; y < rect_max.y; y++)
+				for (int x = rect_min.x; x < rect_max.x; x++)
+				if (compute_locally[y * tile_grid.x + x])
+					cnt++;
+		}
+	}
+
+	support_radii[idx] = support_radius;
+	tiles_touched[idx] = cnt;
+}
+
+// Count companion for the cached integer-strip refinement.  The projection
+// construction runs once per Gaussian; the per-tile loop shares exactly the
+// same linear predicate as duplicateWithKeysOpacityAwarePolytope.
+template <int NUM_DIRECTIONS>
+__global__ void updateTileTouchedOpacityAwarePolytope(
+	const int P,
+	const dim3 tile_grid,
+	const int width,
+	const int height,
+	int* radii,
+	float2* means2D,
+	const float4* conic_opacity,
+	uint32_t* tiles_touched,
+	int2* support_radii,
+	float* support_q_safe,
+	int2* support_polytope_projection_bounds,
+	bool* compute_locally)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	uint32_t cnt = 0;
+	int2 support_radius = {0, 0};
+	float q_safe = -INFINITY;
+	int2* projection_bounds = support_polytope_projection_bounds +
+		static_cast<size_t>(idx) * NUM_DIRECTIONS;
+	if (radii[idx] > 0)
+	{
+		uint2 rect_min, rect_max;
+		if (getOpacityAwareSupportRadii(
+				radii[idx],
+				conic_opacity[idx],
+				support_radius,
+				&q_safe))
+		{
+			cacheOpacitySupportPolytopeProjectionBounds<NUM_DIRECTIONS>(
+				means2D[idx],
+				conic_opacity[idx],
+				q_safe,
+				projection_bounds);
+			getAnisotropicRect(
+				means2D[idx],
+				support_radius.x,
+				support_radius.y,
+				rect_min,
+				rect_max,
+				tile_grid);
+			for (int y = rect_min.y; y < rect_max.y; y++)
+				for (int x = rect_min.x; x < rect_max.x; x++)
+					if (compute_locally[y * tile_grid.x + x] &&
+						tileMayIntersectOpacitySupportPolytope<NUM_DIRECTIONS>(
+							projection_bounds,
+							x,
+							y,
+							width,
+							height))
+						cnt++;
+		}
+		else
+		{
+			// Empty support never reaches emit, but initialize its cache anyway.
+			cacheOpacitySupportPolytopeProjectionBounds<NUM_DIRECTIONS>(
+				means2D[idx],
+				conic_opacity[idx],
+				q_safe,
+				projection_bounds);
+		}
+	}
+	else
+	{
+		cacheOpacitySupportPolytopeProjectionBounds<NUM_DIRECTIONS>(
+			means2D[idx],
+			conic_opacity[idx],
+			q_safe,
+			projection_bounds);
+	}
+
+	support_radii[idx] = support_radius;
+	support_q_safe[idx] = q_safe;
+	tiles_touched[idx] = cnt;
+}
+
+// Exact tile--ellipse companion.  This kernel computes and caches both pieces
+// of support state consumed by duplicateWithKeysOpacityAwareExact; the two
+// kernels call the same tile predicate so scan counts and emitted keys agree.
+__global__ void updateTileTouchedOpacityAwareExact(
+	const int P,
+	const dim3 tile_grid,
+	const int width,
+	const int height,
+	int* radii,
+	float2* means2D,
+	const float4* conic_opacity,
+	uint32_t* tiles_touched,
+	int2* support_radii,
+	float* support_q_safe,
+	int2* support_polytope_projection_bounds,
+	const int support_polytope_direction_count,
+	bool* compute_locally)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	uint32_t cnt = 0;
+	int2 support_radius = {0, 0};
+	float q_safe = -INFINITY;
+	int2* projection_bounds = support_polytope_direction_count > 0
+		? support_polytope_projection_bounds +
+			static_cast<size_t>(idx) * support_polytope_direction_count
+		: nullptr;
+	if (radii[idx] > 0)
+	{
+		uint2 rect_min, rect_max;
+		if (getOpacityAwareSupportRadii(
+				radii[idx],
+				conic_opacity[idx],
+				support_radius,
+				&q_safe))
+		{
+			if (support_polytope_direction_count > 0)
+				cacheOpacitySupportPolytopeProjectionBounds(
+					support_polytope_direction_count,
+					means2D[idx],
+					conic_opacity[idx],
+					q_safe,
+					projection_bounds);
+			getAnisotropicRect(
+				means2D[idx],
+				support_radius.x,
+				support_radius.y,
+				rect_min,
+				rect_max,
+				tile_grid);
+			for (int y = rect_min.y; y < rect_max.y; y++)
+				for (int x = rect_min.x; x < rect_max.x; x++)
+				if (compute_locally[y * tile_grid.x + x] &&
+					tileMayIntersectOpacitySupport(
+						means2D[idx],
+						conic_opacity[idx],
+						q_safe,
+						x,
+							y,
+							width,
+							height) &&
+						tileMayIntersectOpacitySupportPolytope(
+							projection_bounds,
+							support_polytope_direction_count,
+							x,
+							y,
+							width,
+							height))
+					cnt++;
+		}
+	}
+	if (support_polytope_direction_count > 0 &&
+		(radii[idx] <= 0 || support_radius.x <= 0 || support_radius.y <= 0))
+		cacheOpacitySupportPolytopeProjectionBounds(
+			support_polytope_direction_count,
+			means2D[idx],
+			conic_opacity[idx],
+			q_safe,
+			projection_bounds);
+
+	support_radii[idx] = support_radius;
+	support_q_safe[idx] = q_safe;
+	tiles_touched[idx] = cnt;
+}
+
+__global__ void updateTileTouchedOpacityAwareRowSpan(
+	const int P,
+	const dim3 tile_grid,
+	const int width,
+	const int height,
+	int* radii,
+	float2* means2D,
+	const float4* conic_opacity,
+	uint32_t* tiles_touched,
+	int2* support_radii,
+	float* support_q_safe,
+	int2* support_polytope_projection_bounds,
+	const int support_polytope_direction_count,
+	bool* compute_locally)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	uint32_t cnt = 0;
+	int2 support_radius = {0, 0};
+	float q_safe = -INFINITY;
+	int2* projection_bounds = support_polytope_direction_count > 0
+		? support_polytope_projection_bounds +
+			static_cast<size_t>(idx) * support_polytope_direction_count
+		: nullptr;
+	if (radii[idx] > 0)
+	{
+		uint2 rect_min, rect_max;
+		if (getOpacityAwareSupportRadii(
+				radii[idx],
+				conic_opacity[idx],
+				support_radius,
+				&q_safe))
+		{
+			if (support_polytope_direction_count > 0)
+				cacheOpacitySupportPolytopeProjectionBounds(
+					support_polytope_direction_count,
+					means2D[idx],
+					conic_opacity[idx],
+					q_safe,
+					projection_bounds);
+			getAnisotropicRect(
+				means2D[idx],
+				support_radius.x,
+				support_radius.y,
+				rect_min,
+				rect_max,
+				tile_grid);
+			const OpacitySupportRowSpanState span_state =
+				makeOpacitySupportRowSpanState(
+					conic_opacity[idx], q_safe);
+			for (int y = rect_min.y; y < rect_max.y; y++)
+			{
+				const int2 x_span = getOpacitySupportRowTileSpan(
+					span_state,
+					means2D[idx],
+					y,
+					rect_min.x,
+					rect_max.x,
+					width,
+					height);
+				for (int x = x_span.x; x < x_span.y; x++)
+					if (compute_locally[y * tile_grid.x + x] &&
+						tileMayIntersectOpacitySupportPolytope(
+							projection_bounds,
+							support_polytope_direction_count,
+							x,
+							y,
+							width,
+							height))
+						cnt++;
+			}
+		}
+	}
+	if (support_polytope_direction_count > 0 &&
+		(radii[idx] <= 0 || support_radius.x <= 0 || support_radius.y <= 0))
+		cacheOpacitySupportPolytopeProjectionBounds(
+			support_polytope_direction_count,
+			means2D[idx],
+			conic_opacity[idx],
+			q_safe,
+			projection_bounds);
+
+	support_radii[idx] = support_radius;
+	support_q_safe[idx] = q_safe;
+	tiles_touched[idx] = cnt;
+}
+
 void save_log_in_file(int iteration, int global_rank, int world_size, std::string log_folder, const char* filename_prefix, const char* log_content) {
 	char* filename = new char[256];
 	sprintf(filename, "%s/%s_ws=%d_rk=%d.log", log_folder.c_str(), filename_prefix, world_size, global_rank);
@@ -331,6 +990,84 @@ std::tuple<int, int, int, int, int, bool, bool, std::string, std::string, std::s
 			mode, dist_division_mode_str, log_folder_str);
 }
 
+bool rasterizerTimerFastPath(const pybind11::dict& args)
+{
+	return args.contains("rasterizer_timer_fast_path") &&
+		args["rasterizer_timer_fast_path"].cast<bool>();
+}
+
+bool collectStrategyStats(const pybind11::dict& args)
+{
+	return !(args.contains("skip_unused_strategy_stats") &&
+		args["skip_unused_strategy_stats"].cast<bool>());
+}
+
+bool collectRasterizerOutputStats(const pybind11::dict& args)
+{
+	return !(args.contains("rasterizer_skip_unused_output_stats") &&
+		args["rasterizer_skip_unused_output_stats"].cast<bool>());
+}
+
+bool useContributionBitset(const pybind11::dict& args)
+{
+	return args.contains("rasterizer_contribution_bitset") &&
+		args["rasterizer_contribution_bitset"].cast<bool>();
+}
+
+bool useActiveIntersectionCompaction(const pybind11::dict& args)
+{
+	return args.contains("rasterizer_active_intersection_compaction") &&
+		args["rasterizer_active_intersection_compaction"].cast<bool>();
+}
+
+bool useBackwardActiveIntersectionSkip(const pybind11::dict& args)
+{
+	return args.contains("rasterizer_backward_active_intersection_skip") &&
+		args["rasterizer_backward_active_intersection_skip"].cast<bool>();
+}
+
+bool useOpacityAwareSupportCull(const pybind11::dict& args)
+{
+	return args.contains("rasterizer_opacity_aware_support_cull") &&
+		args["rasterizer_opacity_aware_support_cull"].cast<bool>();
+}
+
+bool useOpacityAwareSupportOctagon(const pybind11::dict& args)
+{
+	return args.contains("rasterizer_opacity_aware_support_octagon") &&
+		args["rasterizer_opacity_aware_support_octagon"].cast<bool>();
+}
+
+bool useOpacityAwareSupportPolytope(const pybind11::dict& args)
+{
+	return args.contains("rasterizer_opacity_aware_support_polytope") &&
+		args["rasterizer_opacity_aware_support_polytope"].cast<bool>();
+}
+
+bool useExactSupportTileIntersection(const pybind11::dict& args)
+{
+	return args.contains("rasterizer_exact_support_tile_intersection") &&
+		args["rasterizer_exact_support_tile_intersection"].cast<bool>();
+}
+
+bool useExactSupportRowSpan(const pybind11::dict& args)
+{
+	return args.contains("rasterizer_exact_support_row_span") &&
+		args["rasterizer_exact_support_row_span"].cast<bool>();
+}
+
+bool useWarpReducedBackward(const pybind11::dict& args)
+{
+	return args.contains("rasterizer_warp_reduce_backward") &&
+		args["rasterizer_warp_reduce_backward"].cast<bool>();
+}
+
+bool useBlockReducedBackward(const pybind11::dict& args)
+{
+	return args.contains("rasterizer_block_reduce_backward") &&
+		args["rasterizer_block_reduce_backward"].cast<bool>();
+}
+
 // Forward rendering procedure for differentiable rasterization
 // of Gaussians.
 int CudaRasterizer::Rasterizer::preprocessForward(
@@ -367,7 +1104,13 @@ int CudaRasterizer::Rasterizer::preprocessForward(
 		save_log_in_file(iteration, global_rank, world_size, log_folder, "cuda", log_tmp);
 	}
 
-	MyTimerOnGPU timer;
+	const bool timer_fast_path = rasterizerTimerFastPath(args);
+	const bool collect_strategy_stats = collectStrategyStats(args);
+	if (!collect_strategy_stats && !timer_fast_path)
+		throw std::runtime_error(
+			"skip_unused_strategy_stats requires rasterizer_timer_fast_path");
+	MyTimerOnGPU timer(
+		timer_fast_path, !timer_fast_path || zhx_time, {}, collect_strategy_stats);
 	const float focal_y = height / (2.0f * tan_fovy);
 	const float focal_x = width / (2.0f * tan_fovx);
 
@@ -378,7 +1121,7 @@ int CudaRasterizer::Rasterizer::preprocessForward(
 	// allocate temporary buffer for tiles_touched.
 	// In sep_rendering==True case, we will compute tiles_touched in the renderForward. 
 	// TODO: remove it later by modifying FORWARD::preprocess when we deprecate sep_rendering==False case
-	uint32_t* tiles_touched_temp_buffer;
+	uint32_t* tiles_touched_temp_buffer = nullptr;
 	// CHECK_CUDA(cudaMalloc(&tiles_touched_temp_buffer, P * sizeof(uint32_t)), debug);
 	// CHECK_CUDA(cudaMemset(tiles_touched_temp_buffer, 0, P * sizeof(uint32_t)), debug);
 
@@ -418,7 +1161,7 @@ int CudaRasterizer::Rasterizer::preprocessForward(
 	if (zhx_time && iteration % log_interval == 1) {
 		timer.printAllTimes(iteration, world_size, global_rank, log_folder, true);
 	}
-	delete log_tmp;
+	delete[] log_tmp;
 	// free temporary buffer for tiles_touched. TODO: remove it. 
 	// CHECK_CUDA(cudaFree(tiles_touched_temp_buffer), debug);
 	return num_rendered;
@@ -452,7 +1195,13 @@ void CudaRasterizer::Rasterizer::preprocessBackward(
 {
 	auto [global_rank, world_size, iteration, log_interval, device, zhx_debug, zhx_time, mode, dist_division_mode, log_folder] = prepareArgs(args);
 
-	MyTimerOnGPU timer;
+	const bool timer_fast_path = rasterizerTimerFastPath(args);
+	const bool collect_strategy_stats = collectStrategyStats(args);
+	if (!collect_strategy_stats && !timer_fast_path)
+		throw std::runtime_error(
+			"skip_unused_strategy_stats requires rasterizer_timer_fast_path");
+	MyTimerOnGPU timer(
+		timer_fast_path, !timer_fast_path || zhx_time, {}, collect_strategy_stats);
 	const float focal_y = height / (2.0f * tan_fovy);
 	const float focal_x = width / (2.0f * tan_fovx);
 
@@ -517,6 +1266,7 @@ int CudaRasterizer::Rasterizer::renderForward(
 	std::function<char* (size_t)> geometryBuffer,
 	std::function<char* (size_t)> binningBuffer,
 	std::function<char* (size_t)> imageBuffer,
+	std::function<uint32_t* (size_t)> contributionBitsetBuffer,
 	const int P,
 	const float* background,
 	const int width, int height,
@@ -536,11 +1286,92 @@ int CudaRasterizer::Rasterizer::renderForward(
 	auto [global_rank, world_size, iteration, log_interval, device, zhx_debug, zhx_time, mode, dist_division_mode, log_folder] = prepareArgs(args);	
 	char* log_tmp = new char[500];
 
-	MyTimerOnGPU timer;
+	const bool timer_fast_path = rasterizerTimerFastPath(args);
+	const bool collect_strategy_stats = collectStrategyStats(args);
+	if (!collect_strategy_stats && !timer_fast_path)
+		throw std::runtime_error(
+			"skip_unused_strategy_stats requires rasterizer_timer_fast_path");
+	MyTimerOnGPU timer(
+		timer_fast_path,
+		!timer_fast_path || zhx_time,
+		{"40 duplicateWithKeys", "50 SortPairs", "70 render"},
+		collect_strategy_stats);
+	const bool collect_output_stats = collectRasterizerOutputStats(args);
+	const bool contribution_bitset_enabled = useContributionBitset(args);
+	const bool active_intersection_compaction_requested =
+		useActiveIntersectionCompaction(args);
+	const bool backward_active_intersection_skip_requested =
+		useBackwardActiveIntersectionSkip(args);
+	if (active_intersection_compaction_requested &&
+		!contribution_bitset_enabled)
+		throw std::runtime_error(
+			"rasterizer_active_intersection_compaction requires "
+			"rasterizer_contribution_bitset");
+	if (backward_active_intersection_skip_requested &&
+		!contribution_bitset_enabled)
+		throw std::runtime_error(
+			"rasterizer_backward_active_intersection_skip requires "
+			"rasterizer_contribution_bitset");
+	if (backward_active_intersection_skip_requested &&
+		active_intersection_compaction_requested)
+		throw std::runtime_error(
+			"rasterizer_backward_active_intersection_skip and "
+			"rasterizer_active_intersection_compaction are mutually exclusive");
+	if (backward_active_intersection_skip_requested &&
+		useBlockReducedBackward(args))
+		throw std::runtime_error(
+			"rasterizer_backward_active_intersection_skip does not support "
+			"rasterizer_block_reduce_backward");
+	const bool opacity_aware_support_cull = useOpacityAwareSupportCull(args);
+	const bool opacity_aware_support_octagon =
+		useOpacityAwareSupportOctagon(args);
+	const bool opacity_aware_support_polytope =
+		useOpacityAwareSupportPolytope(args);
+	const int support_polytope_direction_count =
+		opacity_aware_support_polytope
+		? OPACITY_SUPPORT_POLYTOPE_DIRECTIONS
+		: (opacity_aware_support_octagon
+			? OPACITY_SUPPORT_OCTAGON_DIRECTIONS
+			: 0);
+	const bool exact_support_tile_intersection =
+		useExactSupportTileIntersection(args);
+	const bool exact_support_row_span = useExactSupportRowSpan(args);
+	if ((exact_support_tile_intersection || exact_support_row_span ||
+			support_polytope_direction_count > 0) &&
+		!opacity_aware_support_cull)
+		throw std::runtime_error(
+			"support refinement requires "
+			"rasterizer_opacity_aware_support_cull");
+	if (exact_support_tile_intersection && exact_support_row_span)
+		throw std::runtime_error(
+			"rasterizer_exact_support_tile_intersection and "
+			"rasterizer_exact_support_row_span are mutually exclusive");
 
 	size_t chunk_size = required<GeometryState>(P);
+	if (opacity_aware_support_cull)
+	{
+		char* opacity_aware_chunk_size = nullptr;
+		GeometryState::fromChunk(
+			opacity_aware_chunk_size,
+			P,
+			true,
+			true,
+			exact_support_tile_intersection || exact_support_row_span ||
+				support_polytope_direction_count > 0,
+			support_polytope_direction_count);
+		chunk_size = std::max(
+			chunk_size,
+			reinterpret_cast<size_t>(opacity_aware_chunk_size) + 128);
+	}
 	char* chunkptr = geometryBuffer(chunk_size);
-	GeometryState geomState = GeometryState::fromChunk(chunkptr, P, true); // do not allocate extra memory here if sep_rendering==True.
+	GeometryState geomState = GeometryState::fromChunk(
+		chunkptr,
+		P,
+		true,
+		opacity_aware_support_cull,
+		exact_support_tile_intersection || exact_support_row_span ||
+			support_polytope_direction_count > 0,
+		support_polytope_direction_count);
 
 	dim3 tile_grid((width + BLOCK_X - 1) / BLOCK_X, (height + BLOCK_Y - 1) / BLOCK_Y, 1);
 	dim3 block(BLOCK_X, BLOCK_Y, 1);
@@ -553,14 +1384,104 @@ int CudaRasterizer::Rasterizer::renderForward(
 
 	timer.start("24 updateDistributedStatLocally.updateTileTouched");
 	// For sep_rendering==True case (here), we only compute tiles_touched in the renderForward.
-	updateTileTouched <<<(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE, ONE_DIM_BLOCK_SIZE >>> (
-		P,
-		tile_grid,
-		radii,
-		means2D,
-		geomState.tiles_touched,
-		compute_locally
-	);
+	if (exact_support_row_span)
+	{
+		updateTileTouchedOpacityAwareRowSpan <<<(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE, ONE_DIM_BLOCK_SIZE >>> (
+			P,
+			tile_grid,
+			width,
+			height,
+			radii,
+			means2D,
+			conic_opacity,
+			geomState.tiles_touched,
+			geomState.support_radii,
+			geomState.support_q_safe,
+			geomState.support_polytope_projection_bounds,
+			support_polytope_direction_count,
+			compute_locally
+		);
+	}
+	else if (exact_support_tile_intersection)
+	{
+		updateTileTouchedOpacityAwareExact <<<(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE, ONE_DIM_BLOCK_SIZE >>> (
+			P,
+			tile_grid,
+			width,
+			height,
+			radii,
+			means2D,
+			conic_opacity,
+			geomState.tiles_touched,
+			geomState.support_radii,
+			geomState.support_q_safe,
+			geomState.support_polytope_projection_bounds,
+			support_polytope_direction_count,
+			compute_locally
+		);
+	}
+	else if (support_polytope_direction_count > 0)
+	{
+		if (support_polytope_direction_count ==
+			OPACITY_SUPPORT_POLYTOPE_DIRECTIONS)
+			updateTileTouchedOpacityAwarePolytope<
+				OPACITY_SUPPORT_POLYTOPE_DIRECTIONS>
+				<<<(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE,
+					ONE_DIM_BLOCK_SIZE>>>(
+					P,
+					tile_grid,
+					width,
+					height,
+					radii,
+					means2D,
+					conic_opacity,
+					geomState.tiles_touched,
+					geomState.support_radii,
+					geomState.support_q_safe,
+					geomState.support_polytope_projection_bounds,
+					compute_locally);
+		else
+			updateTileTouchedOpacityAwarePolytope<
+				OPACITY_SUPPORT_OCTAGON_DIRECTIONS>
+				<<<(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE,
+					ONE_DIM_BLOCK_SIZE>>>(
+					P,
+					tile_grid,
+					width,
+					height,
+					radii,
+					means2D,
+					conic_opacity,
+					geomState.tiles_touched,
+					geomState.support_radii,
+					geomState.support_q_safe,
+					geomState.support_polytope_projection_bounds,
+					compute_locally);
+	}
+	else if (opacity_aware_support_cull)
+	{
+		updateTileTouchedOpacityAware <<<(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE, ONE_DIM_BLOCK_SIZE >>> (
+			P,
+			tile_grid,
+			radii,
+			means2D,
+			conic_opacity,
+			geomState.tiles_touched,
+			geomState.support_radii,
+			compute_locally
+		);
+	}
+	else
+	{
+		updateTileTouched <<<(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE, ONE_DIM_BLOCK_SIZE >>> (
+			P,
+			tile_grid,
+			radii,
+			means2D,
+			geomState.tiles_touched,
+			compute_locally
+		);
+	}
 	timer.stop("24 updateDistributedStatLocally.updateTileTouched");
 
 	// Compute prefix sum over full list of touched tile counts by Gaussians
@@ -573,6 +1494,19 @@ int CudaRasterizer::Rasterizer::renderForward(
 	int num_rendered;
 	CHECK_CUDA(cudaMemcpy(&num_rendered, geomState.point_offsets + P - 1, sizeof(int), cudaMemcpyDeviceToHost), debug);
 
+	uint32_t* contribution_bitset = nullptr;
+	if (contribution_bitset_enabled)
+	{
+		contribution_bitset = contributionBitsetBuffer(num_rendered);
+		if (num_rendered > 0)
+		{
+			CHECK_CUDA(cudaMemset(
+				contribution_bitset,
+				0,
+				static_cast<size_t>(num_rendered) * (BLOCK_SIZE / 32) * sizeof(uint32_t)), debug)
+		}
+	}
+
 	size_t binning_chunk_size = required<BinningState>(num_rendered);
 	char* binning_chunkptr = binningBuffer(binning_chunk_size);
 	BinningState binningState = BinningState::fromChunk(binning_chunkptr, num_rendered);
@@ -580,16 +1514,113 @@ int CudaRasterizer::Rasterizer::renderForward(
 	timer.start("40 duplicateWithKeys");
 	// For each instance to be rendered, produce adequate [ tile | depth ] key 
 	// and corresponding dublicated Gaussian indices to be sorted
-	duplicateWithKeys << <(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE, ONE_DIM_BLOCK_SIZE >> > (
-		P,
-		means2D,
-		depths,
-		geomState.point_offsets,
-		binningState.point_list_keys_unsorted,
-		binningState.point_list_unsorted,
-		radii,
-		compute_locally,
-		tile_grid)
+	if (exact_support_row_span)
+	{
+		duplicateWithKeysOpacityAwareRowSpan << <(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE, ONE_DIM_BLOCK_SIZE >> > (
+			P,
+			means2D,
+			depths,
+			geomState.point_offsets,
+			binningState.point_list_keys_unsorted,
+			binningState.point_list_unsorted,
+			radii,
+			conic_opacity,
+			geomState.support_radii,
+			geomState.support_q_safe,
+			geomState.support_polytope_projection_bounds,
+			support_polytope_direction_count,
+			compute_locally,
+			tile_grid,
+			width,
+			height);
+	}
+	else if (exact_support_tile_intersection)
+	{
+		duplicateWithKeysOpacityAwareExact << <(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE, ONE_DIM_BLOCK_SIZE >> > (
+			P,
+			means2D,
+			depths,
+			geomState.point_offsets,
+			binningState.point_list_keys_unsorted,
+			binningState.point_list_unsorted,
+			radii,
+			conic_opacity,
+			geomState.support_radii,
+			geomState.support_q_safe,
+			geomState.support_polytope_projection_bounds,
+			support_polytope_direction_count,
+			compute_locally,
+			tile_grid,
+			width,
+			height);
+	}
+	else if (support_polytope_direction_count > 0)
+	{
+		if (support_polytope_direction_count ==
+			OPACITY_SUPPORT_POLYTOPE_DIRECTIONS)
+			duplicateWithKeysOpacityAwarePolytope<
+				OPACITY_SUPPORT_POLYTOPE_DIRECTIONS>
+				<<<(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE,
+					ONE_DIM_BLOCK_SIZE>>>(
+					P,
+					means2D,
+					depths,
+					geomState.point_offsets,
+					binningState.point_list_keys_unsorted,
+					binningState.point_list_unsorted,
+					radii,
+					geomState.support_radii,
+					geomState.support_polytope_projection_bounds,
+					compute_locally,
+					tile_grid,
+					width,
+					height);
+		else
+			duplicateWithKeysOpacityAwarePolytope<
+				OPACITY_SUPPORT_OCTAGON_DIRECTIONS>
+				<<<(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE,
+					ONE_DIM_BLOCK_SIZE>>>(
+					P,
+					means2D,
+					depths,
+					geomState.point_offsets,
+					binningState.point_list_keys_unsorted,
+					binningState.point_list_unsorted,
+					radii,
+					geomState.support_radii,
+					geomState.support_polytope_projection_bounds,
+					compute_locally,
+					tile_grid,
+					width,
+					height);
+	}
+	else if (opacity_aware_support_cull)
+	{
+		duplicateWithKeysOpacityAware << <(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE, ONE_DIM_BLOCK_SIZE >> > (
+			P,
+			means2D,
+			depths,
+			geomState.point_offsets,
+			binningState.point_list_keys_unsorted,
+			binningState.point_list_unsorted,
+			radii,
+			geomState.support_radii,
+			compute_locally,
+			tile_grid);
+	}
+	else
+	{
+		duplicateWithKeys << <(P + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE, ONE_DIM_BLOCK_SIZE >> > (
+			P,
+			means2D,
+			depths,
+			geomState.point_offsets,
+			binningState.point_list_keys_unsorted,
+			binningState.point_list_unsorted,
+			radii,
+			compute_locally,
+			tile_grid);
+	}
 	CHECK_CUDA(, debug)
 	timer.stop("40 duplicateWithKeys");
 
@@ -631,40 +1662,95 @@ int CudaRasterizer::Rasterizer::renderForward(
 		imgState.accum_alpha,
 		imgState.n_contrib,
 		imgState.n_contrib2loss,
+		contribution_bitset,
 		compute_locally,
 		background,
 		out_color), debug)
+
+	// The key scratch has capacity for 2 * num_rendered uint32 words.  Store
+	// one original ID per possible compact entry followed by two range words
+	// per tile.  If that cannot fit, explicitly retain the legacy backward
+	// traversal; backward recomputes this same deterministic capacity check.
+	const bool active_intersection_compaction =
+		active_intersection_compaction_requested &&
+		static_cast<uint64_t>(num_rendered) >=
+			2ull * static_cast<uint64_t>(tile_num);
+	if (active_intersection_compaction)
+	{
+		uint32_t* original_intersection_ids =
+			reinterpret_cast<uint32_t*>(
+				binningState.point_list_keys_unsorted);
+		uint32_t* compact_range_words =
+			original_intersection_ids + num_rendered;
+		compactActiveIntersections<<<tile_num, BLOCK_SIZE>>>(
+			tile_num,
+			imgState.ranges,
+			binningState.point_list,
+			contribution_bitset,
+			binningState.point_list_unsorted,
+			original_intersection_ids,
+			compact_range_words);
+		CHECK_CUDA(, debug)
+	}
+	// Keep dynamic workload feedback fair: the candidate's forward raster
+	// timing includes the compaction kernel that prepares its backward path.
 	timer.stop("70 render");
+	if (active_intersection_compaction_requested)
+		args["stats_collector"]["active_intersection_compaction_applied"] =
+			active_intersection_compaction;
 
 	// TODO: write a kernel to sum a block for n_contrib2loss and save the result in contrib. 
 	// We may have different implementation.
 
-	timer.start("81 sum_n_render");
-	get_n_render<<< (tile_num + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE, ONE_DIM_BLOCK_SIZE >>> (
-		tile_num,
-		imgState.ranges,
-		n_render
-	);
-	timer.stop("81 sum_n_render");
-	timer.start("82 sum_n_consider");
-	reduce_data_per_block<< <tile_grid, block >> > (
-		width, height,
-		imgState.n_contrib,
-		n_consider,
-		compute_locally
-	);
-	timer.stop("82 sum_n_consider");
-	timer.start("83 sum_n_contrib");
-	reduce_data_per_block<< <tile_grid, block >> > (
-		width, height,
-		imgState.n_contrib2loss,
-		n_contrib,
-		compute_locally
-	);
-	timer.stop("83 sum_n_contrib");
+	if (collect_output_stats) {
+		timer.start("81 sum_n_render");
+		get_n_render<<< (tile_num + ONE_DIM_BLOCK_SIZE - 1) / ONE_DIM_BLOCK_SIZE, ONE_DIM_BLOCK_SIZE >>> (
+			tile_num,
+			imgState.ranges,
+			n_render
+		);
+		timer.stop("81 sum_n_render");
+		timer.start("82 sum_n_consider");
+		reduce_data_per_block<< <tile_grid, block >> > (
+			width, height,
+			imgState.n_contrib,
+			n_consider,
+			compute_locally
+		);
+		timer.stop("82 sum_n_consider");
+		timer.start("83 sum_n_contrib");
+		reduce_data_per_block<< <tile_grid, block >> > (
+			width, height,
+			imgState.n_contrib2loss,
+			n_contrib,
+			compute_locally
+		);
+		timer.stop("83 sum_n_contrib");
+	}
 
-	float forward_render_time = timer.elapsedMilliseconds("70 render", "sum") + timer.elapsedMilliseconds("50 SortPairs", "sum") + timer.elapsedMilliseconds("40 duplicateWithKeys", "sum");
-	args["stats_collector"]["forward_render_time"] = forward_render_time;
+	// Preserve the historical dynamic-feedback contract: forward_render_time
+	// models duplicate/sort/render (40/50/70), while the outer Python forward
+	// timer measures the full end-to-end path including interval 24 and the
+	// scan/range kernels.  The primary screen_tokens feedback mode does not
+	// consume this timing field.  Candidate-only compaction remains inside 70
+	// so wall-time feedback cannot receive an artificially free optimization.
+	const std::vector<std::string> forward_timer_names = {
+		"70 render", "50 SortPairs", "40 duplicateWithKeys"};
+	if (!collect_strategy_stats) {
+		args["stats_collector"]["forward_render_time"] = 0.0f;
+	} else if (timer_fast_path && !zhx_time && mode == "train") {
+		timer.deferElapsedMillisecondsSum(
+			args["stats_collector"].cast<pybind11::dict>(),
+			"forward_render_time",
+			forward_timer_names);
+	} else {
+		const float forward_render_time = timer_fast_path
+			? timer.elapsedMillisecondsSum(forward_timer_names, "70 render")
+			: timer.elapsedMilliseconds("70 render", "sum") +
+				timer.elapsedMilliseconds("50 SortPairs", "sum") +
+				timer.elapsedMilliseconds("40 duplicateWithKeys", "sum");
+		args["stats_collector"]["forward_render_time"] = forward_render_time;
+	}
 
 	//////////////////////////// Logging && Save Statictis ////////////////////////////////////////////
 	// DEBUG: print out timing information
@@ -766,6 +1852,7 @@ void CudaRasterizer::Rasterizer::renderBackward(
 	char* geom_buffer,
 	char* binning_buffer,
 	char* img_buffer,
+	const uint32_t* contribution_bitset,
 	bool* compute_locally,//buffer that contains intermedia results
 	const float* dL_dpix,//gradient of output
 	float* dL_dmean2D,//(P, 3)
@@ -780,13 +1867,61 @@ void CudaRasterizer::Rasterizer::renderBackward(
 {
 	auto [global_rank, world_size, iteration, log_interval, device, zhx_debug, zhx_time, mode, dist_division_mode, log_folder] = prepareArgs(args);
 
-	MyTimerOnGPU timer;
+	const bool timer_fast_path = rasterizerTimerFastPath(args);
+	const bool collect_strategy_stats = collectStrategyStats(args);
+	if (!collect_strategy_stats && !timer_fast_path)
+		throw std::runtime_error(
+			"skip_unused_strategy_stats requires rasterizer_timer_fast_path");
+	MyTimerOnGPU timer(
+		timer_fast_path,
+		!timer_fast_path || zhx_time,
+		{"b10 render"},
+		collect_strategy_stats);
 
 	BinningState binningState = BinningState::fromChunk(binning_buffer, R);
 	ImageState imgState = ImageState::fromChunk(img_buffer, width * height);
 
 	const dim3 tile_grid((width + BLOCK_X - 1) / BLOCK_X, (height + BLOCK_Y - 1) / BLOCK_Y, 1);
 	const dim3 block(BLOCK_X, BLOCK_Y, 1);
+	const int tile_num = tile_grid.x * tile_grid.y;
+	const bool active_intersection_compaction_requested =
+		useActiveIntersectionCompaction(args);
+	const bool backward_active_intersection_skip_requested =
+		useBackwardActiveIntersectionSkip(args);
+	const bool active_intersection_compaction =
+		active_intersection_compaction_requested &&
+		static_cast<uint64_t>(R) >=
+			2ull * static_cast<uint64_t>(tile_num);
+	if (active_intersection_compaction &&
+		contribution_bitset == nullptr)
+		throw std::runtime_error(
+			"rasterizer_active_intersection_compaction requires "
+			"rasterizer_contribution_bitset");
+	if (backward_active_intersection_skip_requested &&
+		contribution_bitset == nullptr)
+		throw std::runtime_error(
+			"rasterizer_backward_active_intersection_skip requires "
+			"rasterizer_contribution_bitset");
+	if (backward_active_intersection_skip_requested &&
+		active_intersection_compaction_requested)
+		throw std::runtime_error(
+			"rasterizer_backward_active_intersection_skip and "
+			"rasterizer_active_intersection_compaction are mutually exclusive");
+	if (backward_active_intersection_skip_requested &&
+		useBlockReducedBackward(args))
+		throw std::runtime_error(
+			"rasterizer_backward_active_intersection_skip does not support "
+			"rasterizer_block_reduce_backward");
+	const uint32_t* compact_point_list = nullptr;
+	const uint32_t* original_intersection_ids = nullptr;
+	const uint32_t* compact_range_words = nullptr;
+	if (active_intersection_compaction)
+	{
+		compact_point_list = binningState.point_list_unsorted;
+		original_intersection_ids = reinterpret_cast<const uint32_t*>(
+			binningState.point_list_keys_unsorted);
+		compact_range_words = original_intersection_ids + R;
+	}
 
 	// Compute loss gradients w.r.t. 2D mean position, conic matrix,
 	// opacity and RGB of Gaussians from per-pixel loss gradients.
@@ -798,6 +1933,9 @@ void CudaRasterizer::Rasterizer::renderBackward(
 		block,
 		imgState.ranges,
 		binningState.point_list,
+		compact_range_words,
+		compact_point_list,
+		original_intersection_ids,
 		width, height,
 		background,
 		means2D,
@@ -805,17 +1943,36 @@ void CudaRasterizer::Rasterizer::renderBackward(
 		color_ptr,
 		imgState.accum_alpha,
 		imgState.n_contrib,
+		contribution_bitset,
 		compute_locally,
 		dL_dpix,
 		(float3*)dL_dmean2D,
 		(float4*)dL_dconic,
 		dL_dopacity,
-		dL_dcolor), debug)
+		dL_dcolor,
+		useWarpReducedBackward(args),
+		useBlockReducedBackward(args),
+		active_intersection_compaction,
+		backward_active_intersection_skip_requested), debug)
 	timer.stop("b10 render");
+	if (backward_active_intersection_skip_requested)
+		args["stats_collector"]["backward_active_intersection_skip_applied"] =
+			true;
 
-	float backward_render_time = timer.elapsedMilliseconds("b10 render", "sum");
-	// save backward_render_time in args["stats_collector"] which is a python::dict. Then it could be sent back to python.
-	args["stats_collector"]["backward_render_time"] = backward_render_time;
+	if (!collect_strategy_stats) {
+		args["stats_collector"]["backward_render_time"] = 0.0f;
+	} else if (timer_fast_path && !zhx_time && mode == "train") {
+		timer.deferElapsedMillisecondsSum(
+			args["stats_collector"].cast<pybind11::dict>(),
+			"backward_render_time",
+			{"b10 render"});
+	} else {
+		const float backward_render_time = timer_fast_path
+			? timer.elapsedMillisecondsSum({"b10 render"}, "b10 render")
+			: timer.elapsedMilliseconds("b10 render", "sum");
+		// save backward_render_time in args["stats_collector"] which is a python::dict. Then it could be sent back to python.
+		args["stats_collector"]["backward_render_time"] = backward_render_time;
+	}
 	
 	// Print out timing information
 	if (zhx_time && iteration % log_interval == 1) {
