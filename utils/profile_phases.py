@@ -58,10 +58,11 @@ NESTED_KEYS = [
     "fwd_a2a_collective",  # inside fwd_a2a: the all_to_all calls themselves
     "fwd_a2a_unpack",      # inside fwd_a2a: split + cat of received buffers
     "bwd_a2a_collective",  # inside backward: the autograd all_to_all
-    # Only present under --profile_imbalance: a barrier placed right before the
-    # forward collective.  It measures how long this rank waits for the slowest
-    # rank, which is otherwise hidden inside fwd_a2a_collective.
+    # Only present under --profile_imbalance: barriers placed right before the
+    # forward/backward collectives.  They measure how long this rank waits for
+    # the slowest rank, which is otherwise hidden inside the collective span.
     "fwd_a2a_wait",
+    "bwd_a2a_wait",
 ]
 
 # Phase / nested keys counted as communication for the comm share.
@@ -100,6 +101,11 @@ class _BwdSpan(torch.autograd.Function):
         prof = get_profiler()
         if prof is not None:
             if ctx.mode == "open":
+                # The output-side identity runs immediately before autograd's
+                # all-to-all backward.  A diagnostic barrier here therefore
+                # separates arrival skew from the transfer itself, symmetrically
+                # with the forward path.  No-op without --profile_imbalance.
+                prof.barrier_to_split_wait("bwd_a2a_wait")
                 prof.start_nested(ctx.key)
             else:
                 prof.stop_nested(ctx.key)

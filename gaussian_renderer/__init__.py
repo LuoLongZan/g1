@@ -28,6 +28,7 @@ from scene.gaussian_model import GaussianModel
 import utils.general_utils as utils
 from utils import profile_phases
 import torch.distributed.nn.functional as dist_func
+from gaussian_renderer.fused_screen_exchange import fused_screen_all_to_all
 
 
 def _rasterizer_optimization_cuda_args(args):
@@ -748,21 +749,129 @@ def all_to_all_communication_final(
         return tensors_per_camera
 
     # Merge means2D, rgb, conic_opacity into one functional all-to-all communication call.
+    fused_screen_exchange = bool(
+        getattr(utils.get_args(), "fused_screen_exchange", False)
+    )
     batched_catted_screenspace_states = []
     batched_catted_screenspace_auxiliary_states = []
+    batched_fused_screenspace_states = []
     for k in range(num_cameras):
         means2D, rgb, conic_opacity, radii, depths = batched_screenspace_params[k]
         if k == 0:
             mean2d_dim1 = means2D.shape[1]
             rgb_dim1 = rgb.shape[1]
             conic_opacity_dim1 = conic_opacity.shape[1]
-        batched_catted_screenspace_states.append(
-            torch.cat([means2D, rgb, conic_opacity], dim=1).contiguous()
+        if fused_screen_exchange:
+            batched_fused_screenspace_states.append(
+                torch.cat(
+                    [
+                        means2D,
+                        rgb,
+                        conic_opacity,
+                        radii.detach().float().unsqueeze(1),
+                        depths.detach().unsqueeze(1),
+                    ],
+                    dim=1,
+                ).contiguous()
+            )
+        else:
+            batched_catted_screenspace_states.append(
+                torch.cat([means2D, rgb, conic_opacity], dim=1).contiguous()
+            )
+            batched_catted_screenspace_auxiliary_states.append(
+                torch.cat(
+                    [radii.float().unsqueeze(1), depths.unsqueeze(1)], dim=1
+                ).contiguous()
+            )
+
+    if fused_screen_exchange:
+        if prof is not None:
+            prof.start_nested("fwd_a2a_pack")
+        send_fused_by_peer = []
+        output_split_sizes = []
+        my_rank = utils.DEFAULT_GROUP.rank()
+        for peer in range(utils.DEFAULT_GROUP.size()):
+            fused_parts = []
+            for camera_id in range(num_cameras):
+                row_count = int(send_counts[peer][camera_id])
+                if row_count == 0:
+                    continue
+                row_ids = local_to_gpuj_camk_send_ids[peer][camera_id]
+                fused_parts.append(
+                    batched_fused_screenspace_states[camera_id][row_ids].reshape(
+                        -1, 11
+                    )
+                )
+            send_fused_by_peer.append(
+                _cat_rows_preserving_empty_autograd(
+                    fused_parts, batched_fused_screenspace_states
+                )
+            )
+            output_split_sizes.append(
+                sum(gpui_to_gpuj_imgk_size[peer][my_rank])
+            )
+
+        if prof is not None:
+            prof.stop_nested("fwd_a2a_pack")
+            prof.barrier_to_split_wait()
+            prof.start_nested("fwd_a2a_collective")
+        source_chunks = fused_screen_all_to_all(
+            send_fused_by_peer,
+            output_split_sizes,
+            group=utils.DEFAULT_GROUP,
         )
-        batched_catted_screenspace_auxiliary_states.append(
-            torch.cat(
-                [radii.float().unsqueeze(1), depths.unsqueeze(1)], dim=1
-            ).contiguous()
+        if prof is not None:
+            prof.stop_nested("fwd_a2a_collective")
+            prof.start_nested("fwd_a2a_unpack")
+
+        source_camera_chunks = [
+            chunk.split(gpui_to_gpuj_imgk_size[source][my_rank], dim=0)
+            for source, chunk in enumerate(source_chunks)
+        ]
+        batched_fused_received = []
+        for camera_id in range(num_cameras):
+            camera_parts = [
+                source_camera_chunks[source][camera_id]
+                for source in range(utils.DEFAULT_GROUP.size())
+                if gpui_to_gpuj_imgk_size[source][my_rank][camera_id] > 0
+            ]
+            batched_fused_received.append(
+                _cat_rows_preserving_empty_autograd(
+                    camera_parts,
+                    [
+                        source_camera_chunks[source][camera_id]
+                        for source in range(utils.DEFAULT_GROUP.size())
+                    ],
+                )
+            )
+
+        batched_means2D_redistributed = []
+        batched_rgb_redistributed = []
+        batched_conic_opacity_redistributed = []
+        batched_radii_redistributed = []
+        batched_depths_redistributed = []
+        for fused_camera_rows in batched_fused_received:
+            parameter_rows = fused_camera_rows[:, :9]
+            auxiliary_rows = fused_camera_rows[:, 9:].detach()
+            means2D_rows, rgb_rows, conic_opacity_rows = torch.split(
+                parameter_rows,
+                [mean2d_dim1, rgb_dim1, conic_opacity_dim1],
+                dim=1,
+            )
+            batched_means2D_redistributed.append(means2D_rows)
+            batched_rgb_redistributed.append(rgb_rows)
+            batched_conic_opacity_redistributed.append(conic_opacity_rows)
+            batched_radii_redistributed.append(auxiliary_rows[:, 0].int())
+            batched_depths_redistributed.append(auxiliary_rows[:, 1])
+        if prof is not None:
+            prof.stop_nested("fwd_a2a_unpack")
+        return (
+            batched_means2D_redistributed,
+            batched_rgb_redistributed,
+            batched_conic_opacity_redistributed,
+            batched_radii_redistributed,
+            batched_depths_redistributed,
+            gpui_to_gpuj_imgk_size,
         )
 
     batched_params_redistributed = one_all_to_all(

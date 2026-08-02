@@ -187,6 +187,22 @@ class DistributionParams(ParamGroup):
         self.rasterizer_timer_fast_path = False
         self.rasterizer_skip_unused_output_stats = False
 
+        # Exact communication candidate: fuse the nine differentiable and two
+        # auxiliary screen-space columns into one forward all-to-all, while
+        # returning only the nine required gradient columns in backward.
+        self.fused_screen_exchange = False
+
+        # Permit the normal-dynamic feedback loop to split cameras at this
+        # batch/resolution instead of pinning one whole camera to each rank.
+        # This is opt-in because it changes the workload schedule, even though
+        # the SSIM halo keeps the optimized objective exact at split borders.
+        self.critical_path_elastic_routing = False
+
+        # The native preprocess contract sets radii > 0 exactly for projected
+        # rows that overlap the image.  When a camera has one owner, reuse that
+        # visibility mask instead of launching another rectangle-route kernel.
+        self.compact_single_owner_route = False
+
         # Distribution for 3DGS-wise workloads.
         self.gaussians_distribution = True
         self.redistribute_gaussians_mode = "random_redistribute"  # "no_redistribute"
@@ -446,6 +462,25 @@ def init_args(args):
             raise ValueError(
                 "normal_dynamic_ssim_halo requires CUDA BLOCK_Y >= 5"
             )
+
+    if bool(getattr(args, "critical_path_elastic_routing", False)):
+        if not bool(getattr(args, "normal_dynamic_ssim_halo", False)):
+            raise ValueError(
+                "critical_path_elastic_routing requires "
+                "normal_dynamic_ssim_halo"
+            )
+        if bool(getattr(args, "no_heuristics_update", False)):
+            raise ValueError(
+                "critical_path_elastic_routing conflicts with "
+                "no_heuristics_update"
+            )
+
+    if bool(getattr(args, "compact_single_owner_route", False)) and not bool(
+        getattr(args, "normal_dynamic_ssim_halo", False)
+    ):
+        raise ValueError(
+            "compact_single_owner_route requires normal_dynamic_ssim_halo"
+        )
 
     if bool(getattr(args, "skip_unused_strategy_stats", False)):
         if feedback_mode != "screen_tokens":

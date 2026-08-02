@@ -43,6 +43,10 @@ from gaussian_renderer.workload_division import (  # noqa: E402
 from scene.gaussian_model import GaussianModel  # noqa: E402
 import utils.general_utils as utils  # noqa: E402
 from utils.timer import Timer  # noqa: E402
+from utils.gaussian_gradient_snapshot import (  # noqa: E402
+    gradient_snapshot_config_from_env,
+    parse_snapshot_iterations,
+)
 
 
 PARAMETER_FIELDS = (
@@ -230,6 +234,19 @@ class CombinedOptimizationContracts(unittest.TestCase):
             diff_gaussian_rasterization.deferred_rasterizer_timer_count(), 0
         )
 
+    def test_gradient_snapshot_configuration_is_default_off(self):
+        self.assertEqual(parse_snapshot_iterations("1,513,993,1009"), {1, 513, 993, 1009})
+        self.assertIsNone(gradient_snapshot_config_from_env({}))
+        self.assertEqual(
+            gradient_snapshot_config_from_env(
+                {
+                    "GRENDEL_GAUSSIAN_GRAD_SNAPSHOT_ITERS": "1,513",
+                    "GRENDEL_GAUSSIAN_GRAD_SNAPSHOT_MODE": "dump",
+                }
+            ),
+            {"iterations": {1, 513}, "mode": "dump"},
+        )
+
     def test_combined_profile_keeps_normal_dynamic_feedback(self):
         args = _parser().parse_args(["--combined_optimizations"])
         init_args(args)
@@ -275,6 +292,52 @@ class CombinedOptimizationContracts(unittest.TestCase):
         self.assertFalse(args.normal_dynamic_ssim_halo)
         self.assertTrue(args.rasterizer_active_intersection_compaction)
         self.assertTrue(args.fused_densify_clone_split_transaction)
+
+    def test_elastic_routing_requires_halo_and_feedback_updates(self):
+        with self.assertRaisesRegex(ValueError, "requires normal_dynamic_ssim_halo"):
+            init_args(_parser().parse_args(["--critical_path_elastic_routing"]))
+        with self.assertRaisesRegex(ValueError, "conflicts with no_heuristics_update"):
+            init_args(
+                _parser().parse_args(
+                    [
+                        "--combined_optimizations",
+                        "--critical_path_elastic_routing",
+                        "--no_heuristics_update",
+                    ]
+                )
+            )
+        args = _parser().parse_args(
+            ["--combined_optimizations", "--critical_path_elastic_routing"]
+        )
+        init_args(args)
+        self.assertTrue(args.normal_dynamic_ssim_halo)
+        self.assertTrue(args.critical_path_elastic_routing)
+
+    def test_compact_single_owner_route_reuses_preprocess_visibility(self):
+        args = SimpleNamespace(compact_single_owner_route=True)
+        utils.set_args(args)
+        utils.set_img_size(80, 80)
+        strategy = DivisionStrategyFinal(
+            None,
+            1,
+            [0],
+            [0, 5],
+            [(0, 5)],
+            normal_dynamic_ssim_halo=True,
+        )
+        means2d = torch.zeros((5, 2), dtype=torch.float32)
+        radii = torch.tensor([0, 3, 1, 0, 9], dtype=torch.int32)
+        ids, mask = strategy.get_local2j_ids(
+            means2d,
+            radii,
+            SimpleNamespace(image_height=80, image_width=80),
+            {"mode": "train"},
+        )
+        torch.testing.assert_close(ids[0], torch.tensor([[1], [2], [4]]))
+        torch.testing.assert_close(
+            mask,
+            torch.tensor([[False], [True], [True], [False], [True]]),
+        )
 
     def test_halo_ranges_and_screen_token_feedback(self):
         utils.set_img_size(70, 47)

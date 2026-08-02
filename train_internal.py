@@ -25,6 +25,10 @@ from utils.general_utils import prepare_output_and_logger, globally_sync_for_tim
 import utils.general_utils as utils
 from utils.timer import Timer, End2endTimer
 from utils import profile_phases
+from utils.gaussian_gradient_snapshot import (
+    gradient_snapshot_config_from_env,
+    maybe_save_gaussian_gradient_snapshot,
+)
 from tqdm import tqdm
 from utils.image_utils import psnr
 import torch.distributed as dist
@@ -83,6 +87,15 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
 
     if bg_color is not None:
         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
+
+    gradient_snapshot_config = gradient_snapshot_config_from_env()
+    if gradient_snapshot_config is not None:
+        utils.print_rank_0(
+            "Gaussian gradient snapshots enabled at iterations={} mode={}".format(
+                sorted(gradient_snapshot_config["iterations"]),
+                gradient_snapshot_config["mode"],
+            )
+        )
 
     # Training Loop
     end2end_timers = End2endTimer(args)
@@ -374,6 +387,25 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                     for param in gaussians.all_parameters():
                         if param.grad is not None:
                             param.grad /= args.bsz
+
+                gradient_snapshot_path = maybe_save_gaussian_gradient_snapshot(
+                    gradient_snapshot_config,
+                    gaussians.optimizer,
+                    model_path=scene.model_path,
+                    iteration=iteration,
+                    rank=utils.GLOBAL_RANK,
+                    world_size=utils.WORLD_SIZE,
+                    batch_size=args.bsz,
+                    normalization=(
+                        "accumu"
+                        if args.lr_scale_mode == "accumu"
+                        else "divide_by_bsz"
+                    ),
+                )
+                if gradient_snapshot_path is not None:
+                    log_file.write(
+                        f"Gaussian gradient snapshot: {gradient_snapshot_path}\n"
+                    )
 
                 if not args.stop_update_param:
                     gaussians.optimizer.step()

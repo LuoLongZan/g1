@@ -840,6 +840,15 @@ class DivisionStrategyFinal:
                 raise RuntimeError(
                     "normal_dynamic_ssim_halo strategy requires training mode"
                 )
+            if self.world_size == 1 and bool(
+                getattr(utils.get_args(), "compact_single_owner_route", False)
+            ):
+                # preprocessCUDA leaves radii at zero for every culled or
+                # zero-tile Gaussian and assigns a positive radius only after
+                # getRect reports non-empty image overlap.  For a sole owner,
+                # that is the exact predicate used by getTouchedIdsBoolCUDA.
+                local2j_ids_bool = (radii > 0).unsqueeze(1)
+                return [local2j_ids_bool[:, 0].nonzero()], local2j_ids_bool
             if self.world_size > 1 or int(means2D.shape[0]) == 0:
                 return self._normal_dynamic_ssim_halo_local2j_ids(
                     means2D,
@@ -1147,10 +1156,14 @@ def finish_strategy_final(
         or (utils.DEFAULT_GROUP.size() == 1)
         or (args.no_heuristics_update)
         or (
-            args.bsz >= utils.DEFAULT_GROUP.size()
+            not bool(getattr(args, "critical_path_elastic_routing", False))
+            and args.bsz >= utils.DEFAULT_GROUP.size()
             and (utils.get_img_height() <= 1080 or utils.get_img_width() <= 1920)
         )
-        or (utils.get_img_height() <= 600 or utils.get_img_width() <= 1000)
+        or (
+            not bool(getattr(args, "critical_path_elastic_routing", False))
+            and (utils.get_img_height() <= 600 or utils.get_img_width() <= 1000)
+        )
     ):
         return
 
