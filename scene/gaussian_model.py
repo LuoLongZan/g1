@@ -696,9 +696,11 @@ class GaussianModel:
         # Split the point cloud across the ranks.
 
         if args.gaussians_distribution and utils.WORLD_SIZE > 1:
-            chunk = xyz.shape[0] // utils.WORLD_SIZE + 1
-            point_ind_l = chunk * utils.LOCAL_RANK
-            point_ind_r = min(chunk * (utils.LOCAL_RANK + 1), xyz.shape[0])
+            point_ind_l, point_ind_r = utils.get_local_chunk_l_r(
+                xyz.shape[0],
+                utils.DEFAULT_GROUP.size(),
+                utils.DEFAULT_GROUP.rank(),
+            )
             # xyz = xyz[point_ind_l:point_ind_r].contiguous()
             # features_dc = features_dc[point_ind_l:point_ind_r].contiguous()
             # features_extra = features_extra[point_ind_l:point_ind_r].contiguous()
@@ -786,36 +788,59 @@ class GaussianModel:
                 optimizable_tensors[group["name"]] = group["params"][0]
         return optimizable_tensors
 
-    def _prune_optimizer(self, mask):
+    def _prune_optimizer(self, selector, use_index_select=False):
         optimizable_tensors = {}
+
+        def select_rows(tensor):
+            if use_index_select:
+                return torch.index_select(tensor, 0, selector)
+            return tensor[selector]
+
         for group in self.optimizer.param_groups:
             stored_state = self.optimizer.state.get(group["params"][0], None)
             if stored_state is not None:
                 if "exp_avg" not in stored_state:
-                    stored_state["momentum_buffer"] = stored_state["momentum_buffer"][
-                        mask
-                    ]
+                    stored_state["momentum_buffer"] = select_rows(
+                        stored_state["momentum_buffer"]
+                    )
                 else:
-                    stored_state["exp_avg"] = stored_state["exp_avg"][mask]
-                    stored_state["exp_avg_sq"] = stored_state["exp_avg_sq"][mask]
+                    stored_state["exp_avg"] = select_rows(stored_state["exp_avg"])
+                    stored_state["exp_avg_sq"] = select_rows(
+                        stored_state["exp_avg_sq"]
+                    )
 
                 del self.optimizer.state[group["params"][0]]
                 group["params"][0] = nn.Parameter(
-                    (group["params"][0][mask].requires_grad_(True))
+                    select_rows(group["params"][0]).requires_grad_(True)
                 )
                 self.optimizer.state[group["params"][0]] = stored_state
 
                 optimizable_tensors[group["name"]] = group["params"][0]
             else:
                 group["params"][0] = nn.Parameter(
-                    group["params"][0][mask].requires_grad_(True)
+                    select_rows(group["params"][0]).requires_grad_(True)
                 )
                 optimizable_tensors[group["name"]] = group["params"][0]
         return optimizable_tensors
 
     def prune_points(self, mask):
         valid_points_mask = ~mask
-        optimizable_tensors = self._prune_optimizer(valid_points_mask)
+        use_index_select = bool(
+            getattr(utils.get_args(), "densify_prune_index_select", False)
+        )
+        if use_index_select:
+            if mask.dtype != torch.bool or mask.dim() != 1:
+                raise ValueError("densification prune mask must be a 1-D bool tensor")
+            if int(mask.shape[0]) != int(self._xyz.shape[0]):
+                raise ValueError("densification prune mask length mismatch")
+            valid_selector = torch.nonzero(
+                valid_points_mask, as_tuple=False
+            ).squeeze(1)
+        else:
+            valid_selector = valid_points_mask
+        optimizable_tensors = self._prune_optimizer(
+            valid_selector, use_index_select=use_index_select
+        )
 
         self._xyz = optimizable_tensors["xyz"]
         self._features_dc = optimizable_tensors["f_dc"]
@@ -824,15 +849,18 @@ class GaussianModel:
         self._scaling = optimizable_tensors["scaling"]
         self._rotation = optimizable_tensors["rotation"]
 
-        self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
+        def select_aux(tensor):
+            if use_index_select:
+                return torch.index_select(tensor, 0, valid_selector)
+            return tensor[valid_selector]
 
-        self.send_to_gpui_cnt = self.send_to_gpui_cnt[valid_points_mask]
-
-        self.denom = self.denom[valid_points_mask]
-        self.max_radii2D = self.max_radii2D[valid_points_mask]
-        self.sum_visible_count_in_one_batch = self.sum_visible_count_in_one_batch[
-            valid_points_mask
-        ]
+        self.xyz_gradient_accum = select_aux(self.xyz_gradient_accum)
+        self.send_to_gpui_cnt = select_aux(self.send_to_gpui_cnt)
+        self.denom = select_aux(self.denom)
+        self.max_radii2D = select_aux(self.max_radii2D)
+        self.sum_visible_count_in_one_batch = select_aux(
+            self.sum_visible_count_in_one_batch
+        )
 
     def cat_tensors_to_optimizer(self, tensors_dict):
         optimizable_tensors = {}
@@ -1002,6 +1030,136 @@ class GaussianModel:
             new_send_to_gpui_cnt,
         )
 
+    def densify_clone_split_transaction(
+        self, grads, grad_threshold, scene_extent, N=2
+    ):
+        """Append clone and split children with one optimizer transaction.
+
+        Clone and split predicates are disjoint (small versus large scale), so
+        both selectors can be evaluated on the same pre-densification state.
+        Child ordering and the split RNG call match the legacy clone-then-split
+        sequence exactly; only the large parameter/Adam tensor copies are
+        fused.
+        """
+
+        args = utils.get_args()
+        n_init_points = int(self.get_xyz.shape[0])
+        use_indices = bool(
+            getattr(args, "densify_selection_index_select", False)
+        )
+
+        def selector_from_mask(mask):
+            if use_indices:
+                return torch.nonzero(mask, as_tuple=False).squeeze(1)
+            return mask
+
+        def select_rows(tensor, selector):
+            if use_indices:
+                return torch.index_select(tensor, 0, selector)
+            return tensor[selector]
+
+        activated_scaling = self.get_scaling
+        scaling_max = torch.max(activated_scaling, dim=1).values
+
+        clone_mask = torch.logical_and(
+            torch.norm(grads, dim=-1) >= grad_threshold,
+            scaling_max <= self.percent_dense * scene_extent,
+        )
+        clone_selector = selector_from_mask(clone_mask)
+        clone_count = (
+            int(clone_selector.numel())
+            if use_indices
+            else int(clone_mask.sum().item())
+        )
+        utils.get_log_file().write(
+            "Number of cloned gaussians: {}\n".format(clone_count)
+        )
+
+        clone_xyz = select_rows(self._xyz, clone_selector)
+        clone_features_dc = select_rows(self._features_dc, clone_selector)
+        clone_features_rest = select_rows(self._features_rest, clone_selector)
+        clone_opacity = select_rows(self._opacity, clone_selector)
+        clone_scaling = select_rows(self._scaling, clone_selector)
+        clone_rotation = select_rows(self._rotation, clone_selector)
+        clone_send_to_gpui_cnt = select_rows(
+            self.send_to_gpui_cnt, clone_selector
+        )
+
+        padded_grad = torch.zeros((n_init_points), device="cuda")
+        padded_grad[: grads.shape[0]] = grads.squeeze()
+        split_mask = torch.logical_and(
+            padded_grad >= grad_threshold,
+            scaling_max > self.percent_dense * scene_extent,
+        )
+        split_selector = selector_from_mask(split_mask)
+        split_count = (
+            int(split_selector.numel())
+            if use_indices
+            else int(split_mask.sum().item())
+        )
+
+        split_activated_scaling = select_rows(
+            activated_scaling, split_selector
+        )
+        stds = split_activated_scaling.repeat(N, 1)
+        means = torch.zeros((stds.size(0), 3), device="cuda")
+        # Keep this single torch.normal call in the same place/order as the
+        # legacy split path so CUDA RNG state is unchanged.
+        samples = torch.normal(mean=means, std=stds)
+        utils.get_log_file().write(
+            "Number of split gaussians: {}\n".format(split_count)
+        )
+
+        selected_split_rotation = select_rows(self._rotation, split_selector)
+        rots = build_rotation(selected_split_rotation).repeat(N, 1, 1)
+        split_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + select_rows(
+            self.get_xyz, split_selector
+        ).repeat(N, 1)
+        split_scaling = self.scaling_inverse_activation(
+            split_activated_scaling.repeat(N, 1) / (0.8 * N)
+        )
+        split_rotation = selected_split_rotation.repeat(N, 1)
+        split_features_dc = select_rows(
+            self._features_dc, split_selector
+        ).repeat(N, 1, 1)
+        split_features_rest = select_rows(
+            self._features_rest, split_selector
+        ).repeat(N, 1, 1)
+        split_opacity = select_rows(self._opacity, split_selector).repeat(N, 1)
+        split_send_to_gpui_cnt = select_rows(
+            self.send_to_gpui_cnt, split_selector
+        ).repeat(N, 1)
+
+        self.densification_postfix(
+            torch.cat((clone_xyz, split_xyz), dim=0),
+            torch.cat((clone_features_dc, split_features_dc), dim=0),
+            torch.cat((clone_features_rest, split_features_rest), dim=0),
+            torch.cat((clone_opacity, split_opacity), dim=0),
+            torch.cat((clone_scaling, split_scaling), dim=0),
+            torch.cat((clone_rotation, split_rotation), dim=0),
+            torch.cat(
+                (clone_send_to_gpui_cnt, split_send_to_gpui_cnt), dim=0
+            ),
+        )
+
+        appended_count = clone_count + N * split_count
+        split_parent_prune_filter = torch.cat(
+            (
+                split_mask,
+                torch.zeros(
+                    appended_count,
+                    device="cuda",
+                    dtype=torch.bool,
+                ),
+            )
+        )
+        if bool(
+            getattr(args, "fused_densify_single_prune_transaction", False)
+        ):
+            return split_parent_prune_filter
+        self.prune_points(split_parent_prune_filter)
+        return None
+
     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size):
         args = utils.get_args()
         if not args.gaussians_distribution and utils.DEFAULT_GROUP.size() > 1:
@@ -1018,14 +1176,23 @@ class GaussianModel:
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
 
-        densification_stats = {}
-        densification_stats["view_space_grad"] = grads.mean().item()
-        densification_stats["view_space_grad_max"] = grads.max().item()
+        if not bool(getattr(args, "skip_unused_densification_stats", False)):
+            densification_stats = {}
+            densification_stats["view_space_grad"] = grads.mean().item()
+            densification_stats["view_space_grad_max"] = grads.max().item()
 
-        self.densify_and_clone(grads, max_grad, extent)
-        self.densify_and_split(grads, max_grad, extent)
+        if bool(
+            getattr(args, "fused_densify_clone_split_transaction", False)
+        ):
+            split_parent_prune_filter = self.densify_clone_split_transaction(
+                grads, max_grad, extent
+            )
+        else:
+            split_parent_prune_filter = None
+            self.densify_and_clone(grads, max_grad, extent)
+            self.densify_and_split(grads, max_grad, extent)
 
-        prune_mask = (self.get_opacity < min_opacity).squeeze()
+        prune_mask = (self.get_opacity < min_opacity).squeeze(-1)
         if max_screen_size:
             big_points_vs = self.max_radii2D > max_screen_size
             # NOTE: this is bug in its implementation.
@@ -1039,16 +1206,28 @@ class GaussianModel:
             prune_mask = torch.logical_or(
                 torch.logical_or(prune_mask, big_points_vs), big_points_ws
             )
+        if split_parent_prune_filter is not None:
+            if split_parent_prune_filter.shape != prune_mask.shape:
+                raise RuntimeError("deferred split-parent prune mask shape mismatch")
+            prune_mask = torch.logical_or(
+                split_parent_prune_filter, prune_mask
+            )
         self.prune_points(prune_mask)
 
-        torch.cuda.empty_cache()
+        if not bool(getattr(args, "skip_densify_empty_cache", False)):
+            torch.cuda.empty_cache()
 
     def add_densification_stats(
         self, viewspace_point_tensor, update_filter
     ):  # the :2] is a weird implementation. It is because viewspace_point_tensor is (N, 3) tensor.
-        self.xyz_gradient_accum[update_filter] += torch.norm(
-            viewspace_point_tensor.grad[update_filter, :2], dim=-1, keepdim=True
-        )
+        # Empty A2A routes are intentionally not materialized.  If every route
+        # for one camera is empty, autograd therefore leaves its retained
+        # screen-space gradient as None.  That is mathematically an all-zero
+        # gradient: keep the legacy denominator update, but add no norm.
+        if viewspace_point_tensor.grad is not None:
+            self.xyz_gradient_accum[update_filter] += torch.norm(
+                viewspace_point_tensor.grad[update_filter, :2], dim=-1, keepdim=True
+            )
         self.denom[update_filter] += 1
 
     def gsplat_add_densification_stats(

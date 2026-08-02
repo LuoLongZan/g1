@@ -10,6 +10,7 @@
 #
 
 from argparse import ArgumentParser, Namespace
+import math
 import sys
 import os
 from gaussian_renderer.distribution_config import init_image_distribution_config
@@ -90,6 +91,9 @@ class ModelParams(ParamGroup):
         self._images = "images"
         self._white_background = False
         self.eval = False
+        # Optional warm-start PLY directory (containing point_cloud.ply).
+        # Keeping the default empty preserves the original COLMAP bootstrap.
+        self.load_ply_path = ""
         super().__init__(parser, "Loading Parameters", sentinel)
 
     def extract(self, args):
@@ -130,6 +134,17 @@ class OptimizationParams(ParamGroup):
         self.random_background = False
         self.min_opacity = 0.005
         self.lr_scale_mode = "sqrt"  # can be "linear", "sqrt", or "accumu"
+
+        # Exact-order densification implementation imported from the RDMA
+        # optimization line.  The individual switches remain available for
+        # focused ablations; --combined_optimizations enables the candidate
+        # combination in init_args().
+        self.fused_densify_clone_split_transaction = False
+        self.fused_densify_single_prune_transaction = False
+        self.densify_selection_index_select = False
+        self.densify_prune_index_select = False
+        self.skip_unused_densification_stats = False
+        self.skip_densify_empty_cache = False
         super().__init__(parser, "Optimization Parameters")
 
 
@@ -143,6 +158,34 @@ class DistributionParams(ParamGroup):
         self.border_divpos_coeff = 1.0
         self.adjust_strategy_warmp_iterations = -1
         self.save_strategy_history = False
+
+        # Combined local + RDMA optimization profile.  Existing local fast
+        # paths remain the default; this opt-in switch adds the complementary
+        # RDMA structural and densification paths.
+        self.combined_optimizations = False
+
+        # Keep the full 11x11 SSIM neighbourhood at dynamic tile-row
+        # boundaries.  This is a correctness fix and must be enabled for both
+        # baseline and candidate when making quality comparisons.
+        self.normal_dynamic_ssim_halo = False
+
+        # Dynamic load feedback.  screen_tokens avoids feeding accelerated
+        # kernel timings back into the partitioner and makes render/loss timer
+        # statistics dead state.
+        self.strategy_feedback_mode = "wall_time"  # wall_time, screen_tokens
+        self.strategy_feedback_screen_token_tile_weight = 1200
+        self.strategy_feedback_screen_token_scale = 0.0002
+        self.skip_unused_strategy_stats = False
+
+        # Rasterizer structural fast paths.  "warp" preserves the optimized
+        # local backward kernel; "plain" is the original reference path and
+        # "block" is retained for isolated experiments only.
+        self.rasterizer_backward_mode = "warp"  # plain, warp, block
+        self.rasterizer_opacity_aware_support_cull = False
+        self.rasterizer_contribution_bitset = False
+        self.rasterizer_active_intersection_compaction = False
+        self.rasterizer_timer_fast_path = False
+        self.rasterizer_skip_unused_output_stats = False
 
         # Distribution for 3DGS-wise workloads.
         self.gaussians_distribution = True
@@ -183,6 +226,11 @@ class BenchmarkParams(ParamGroup):
         self.check_cpu_memory = False  # check cpu memory usage.
         self.log_memory_summary = False
 
+        # Kernel-level breakdown with torch.profiler, for a few steps in the
+        # middle of a run.  The phase profiler says *where* time goes; this says
+        # which kernels, which is what you need to decide what to rewrite.
+        self.profile_kernels = 0  # number of steps to trace; 0 disables.
+
         # Non-overlapping phase profiler (utils/profile_phases.py).  Unlike
         # enable_timer it records every step in the measured window and never
         # injects extra cuda synchronizations inside the step.
@@ -190,6 +238,14 @@ class BenchmarkParams(ParamGroup):
         self.profile_warmup_batches = 20  # batches skipped before recording.
         self.profile_max_batches = -1  # -1 records until the run ends.
         self.profile_output = ""  # defaults to log_folder/phase_profile_*.json
+
+        # Attribute the cost of a collective between "waiting for the slowest
+        # rank" and "moving bytes".  A collective reports both as one number, so
+        # with this flag a barrier is timed immediately before the all-to-all:
+        # the barrier absorbs the imbalance, leaving the collective to measure
+        # transfer.  This CHANGES the schedule (it removes overlap), so it is a
+        # diagnostic run, not a configuration to train under.
+        self.profile_imbalance = False
 
         super().__init__(parser, "Benchmark Parameters")
 
@@ -282,6 +338,160 @@ def find_latest_checkpoint(log_folder):
 
 def init_args(args):
 
+    # Expand the single public profile into explicit, logged switches.  This
+    # keeps args.json self-describing and still lets each component be enabled
+    # independently for an ablation without the meta switch.
+    if bool(getattr(args, "combined_optimizations", False)):
+        args.normal_dynamic_ssim_halo = True
+        args.rasterizer_backward_mode = "warp"
+        args.rasterizer_opacity_aware_support_cull = True
+        args.rasterizer_contribution_bitset = True
+        args.rasterizer_active_intersection_compaction = True
+        args.rasterizer_timer_fast_path = True
+        args.rasterizer_skip_unused_output_stats = True
+        args.fused_densify_clone_split_transaction = True
+        args.fused_densify_single_prune_transaction = True
+        args.densify_selection_index_select = True
+        args.densify_prune_index_select = True
+        args.skip_unused_densification_stats = True
+        args.skip_densify_empty_cache = True
+
+        required_python_symbols = (
+            "deferred_rasterizer_timer_count",
+            "flush_deferred_rasterizer_timers",
+        )
+        required_native_symbols = (
+            "deferred_rasterizer_timer_count",
+            "flush_deferred_rasterizer_timers",
+            "get_local2j_ids_bool_opacity_aware",
+            "owner_tile_route_select_rows_bool",
+        )
+        missing = [
+            "python:" + name
+            for name in required_python_symbols
+            if not hasattr(diff_gaussian_rasterization, name)
+        ] + [
+            "native:" + name
+            for name in required_native_symbols
+            if not hasattr(diff_gaussian_rasterization._C, name)
+        ]
+        if missing:
+            raise RuntimeError(
+                "combined_optimizations requires the bundled rasterizer ABI; "
+                "rebuild/install submodules/diff-gaussian-rasterization "
+                "(missing: {})".format(", ".join(missing))
+            )
+
+    # Normalize single-process launches before validating options that only
+    # make sense for distributed image/Gaussian partitioning.  In particular,
+    # the combined profile may enable the SSIM halo above, but a single rank
+    # has no partition boundary that needs halo pixels.
+    if utils.DEFAULT_GROUP.size() == 1:
+        args.gaussians_distribution = False
+        args.image_distribution = False
+        args.image_distribution_mode = ""
+        args.distributed_dataset_storage = False
+        args.distributed_save = False
+        args.local_sampling = False
+        args.normal_dynamic_ssim_halo = False
+
+    feedback_mode = str(
+        getattr(args, "strategy_feedback_mode", "wall_time")
+    ).lower()
+    if feedback_mode not in ("wall_time", "screen_tokens"):
+        raise ValueError(
+            "strategy_feedback_mode must be wall_time or screen_tokens"
+        )
+    args.strategy_feedback_mode = feedback_mode
+    if feedback_mode == "screen_tokens":
+        tile_weight = int(
+            getattr(args, "strategy_feedback_screen_token_tile_weight", 1200)
+        )
+        scale = float(
+            getattr(args, "strategy_feedback_screen_token_scale", 0.0002)
+        )
+        if tile_weight < 0:
+            raise ValueError(
+                "strategy_feedback_screen_token_tile_weight must be non-negative"
+            )
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError(
+                "strategy_feedback_screen_token_scale must be finite and positive"
+            )
+
+    backward_mode = str(
+        getattr(args, "rasterizer_backward_mode", "warp")
+    ).lower()
+    if backward_mode not in ("plain", "warp", "block"):
+        raise ValueError(
+            "rasterizer_backward_mode must be plain, warp, or block"
+        )
+    args.rasterizer_backward_mode = backward_mode
+
+    if bool(getattr(args, "normal_dynamic_ssim_halo", False)):
+        if args.backend != "default":
+            raise ValueError(
+                "normal_dynamic_ssim_halo currently requires backend=default"
+            )
+        if not args.image_distribution or args.image_distribution_mode != "final":
+            raise ValueError(
+                "normal_dynamic_ssim_halo requires image_distribution_mode=final"
+            )
+        if not args.gaussians_distribution:
+            raise ValueError(
+                "normal_dynamic_ssim_halo requires sharded Gaussian experts"
+            )
+        _, cuda_block_y, _ = diff_gaussian_rasterization._C.get_block_XY()
+        if int(cuda_block_y) < 5:
+            raise ValueError(
+                "normal_dynamic_ssim_halo requires CUDA BLOCK_Y >= 5"
+            )
+
+    if bool(getattr(args, "skip_unused_strategy_stats", False)):
+        if feedback_mode != "screen_tokens":
+            raise ValueError(
+                "skip_unused_strategy_stats requires screen-token feedback"
+            )
+        if not bool(getattr(args, "rasterizer_timer_fast_path", False)):
+            raise ValueError(
+                "skip_unused_strategy_stats requires rasterizer_timer_fast_path"
+            )
+
+    if bool(getattr(args, "rasterizer_active_intersection_compaction", False)):
+        if not bool(getattr(args, "rasterizer_contribution_bitset", False)):
+            raise ValueError(
+                "rasterizer_active_intersection_compaction requires "
+                "rasterizer_contribution_bitset"
+            )
+
+    if bool(getattr(args, "fused_densify_single_prune_transaction", False)):
+        if not bool(
+            getattr(args, "fused_densify_clone_split_transaction", False)
+        ):
+            raise ValueError(
+                "fused_densify_single_prune_transaction requires "
+                "fused_densify_clone_split_transaction"
+            )
+
+    if bool(getattr(args, "densify_selection_index_select", False)):
+        if not bool(
+            getattr(args, "fused_densify_clone_split_transaction", False)
+        ):
+            raise ValueError(
+                "densify_selection_index_select requires "
+                "fused_densify_clone_split_transaction"
+            )
+
+    if bool(getattr(args, "rasterizer_skip_unused_output_stats", False)):
+        if args.backend != "default":
+            raise ValueError(
+                "rasterizer_skip_unused_output_stats requires backend=default"
+            )
+        if bool(getattr(args, "zhx_time", False)):
+            raise ValueError(
+                "rasterizer_skip_unused_output_stats conflicts with zhx_time"
+            )
+
     if args.opacity_reset_until_iter == -1:
         args.opacity_reset_until_iter = args.densify_until_iter + args.bsz
 
@@ -290,14 +500,6 @@ def init_args(args):
 
     if args.auto_start_checkpoint:
         args.start_checkpoint = find_latest_checkpoint(args.log_folder)
-
-    if utils.DEFAULT_GROUP.size() == 1:
-        args.gaussians_distribution = False
-        args.image_distribution = False
-        args.image_distribution_mode = ""
-        args.distributed_dataset_storage = False
-        args.distributed_save = False
-        args.local_sampling = False
 
     if args.preload_dataset_to_gpu:
         args.distributed_dataset_storage = False

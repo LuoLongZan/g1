@@ -169,7 +169,7 @@ class Scene:
                     self.model_path, "point_cloud", "iteration_" + str(self.loaded_iter)
                 )
             )
-        elif hasattr(args, "load_ply_path"):
+        elif getattr(args, "load_ply_path", ""):
             self.gaussians.load_ply(args.load_ply_path)
         else:
             self.gaussians.create_from_pcd(scene_info.point_cloud, self.cameras_extent)

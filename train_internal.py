@@ -4,6 +4,7 @@ import json
 from utils.loss_utils import l1_loss
 from gaussian_renderer import (
     distributed_preprocess3dgs_and_all2all_final,
+    flush_deferred_rasterizer_timers,
     render_final,
     gsplat_distributed_preprocess3dgs_and_all2all_final,
     gsplat_render_final,
@@ -94,6 +95,13 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
     progress_bar.update(start_from_this_iteration - 1)
     num_trained_batches = 0
 
+    # Kernel-level trace of a few steady-state steps.  Started after the phase
+    # profiler's warmup so it sees the same work the phase table describes.
+    kernel_prof = None
+    kernel_prof_steps = int(getattr(args, "profile_kernels", 0))
+    kernel_prof_start = prof.warmup_batches if prof.enabled else 20
+    kernel_prof_stop = kernel_prof_start + kernel_prof_steps
+
     ema_loss_for_log = 0
     for iteration in range(
         start_from_this_iteration, opt_args.iterations + 1, args.bsz
@@ -105,6 +113,22 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
         utils.set_cur_iter(iteration)
         gaussians.update_learning_rate(iteration)
         num_trained_batches += 1
+        if kernel_prof_steps > 0:
+            if num_trained_batches - 1 == kernel_prof_start:
+                kernel_prof = torch.profiler.profile(
+                    activities=[
+                        torch.profiler.ProfilerActivity.CPU,
+                        torch.profiler.ProfilerActivity.CUDA,
+                    ],
+                    record_shapes=False,
+                    with_stack=False,
+                )
+                kernel_prof.__enter__()
+            elif kernel_prof is not None and num_trained_batches - 1 == kernel_prof_stop:
+                kernel_prof.__exit__(None, None, None)
+                _write_kernel_profile(kernel_prof, args, log_file, kernel_prof_steps)
+                kernel_prof = None
+                kernel_prof_steps = 0
         timers.clear()
         prof.begin_step()
         prof.start("sample_cameras")
@@ -143,7 +167,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             prof.start("prepare_strategies")
             timers.start("prepare_strategies")
             batched_strategies, gpuid2tasks = start_strategy_final(
-                batched_cameras, strategy_history
+                batched_cameras, strategy_history, mode="train"
             )
             timers.stop("prepare_strategies")
 
@@ -205,6 +229,13 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
         prof.start("backward")
         timers.start("backward")
         loss_sum.backward()
+        if bool(getattr(args, "rasterizer_timer_fast_path", False)):
+            # Native render timers keep their event pairs pending so individual
+            # camera calls do not synchronize.  Resolve all of them once after
+            # autograd, before finish_strategy_final consumes wall-time fields.
+            # In screen-token/skip-stats mode the pending queue is empty and
+            # this is a no-op.
+            flush_deferred_rasterizer_timers()
         timers.stop("backward")
         prof.stop("backward")
         utils.check_initial_gpu_memory_usage("after backward")
@@ -385,7 +416,90 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                 "\nphase profile: no batches recorded "
                 "(warmup {} exceeded the run length)\n".format(prof.warmup_batches)
             )
+    if kernel_prof is not None:
+        # The normal close happens when the next batch reaches
+        # kernel_prof_stop.  A run that ends exactly at the trace boundary has
+        # no next batch, so close and emit the partial/final trace here.
+        kernel_prof.__exit__(None, None, None)
+        traced_steps = max(1, num_trained_batches - kernel_prof_start)
+        _write_kernel_profile(
+            kernel_prof,
+            args,
+            log_file,
+            min(kernel_prof_steps, traced_steps),
+        )
     progress_bar.close()
+
+
+def _write_kernel_profile(kernel_prof, args, log_file, n_steps):
+    """Summarize a torch.profiler trace by kernel and by functional group."""
+
+    def group_of(name):
+        n = name.lower()
+        if "nccl" in n or "alltoall" in n or "allgather" in n or "allreduce" in n:
+            return "NCCL/comm"
+        if "preprocess" in n:
+            return "rasterizer preprocess"
+        if "render" in n:
+            return "rasterizer render"
+        if any(k in n for k in ("conv", "implicit_gemm", "wgrad", "dgrad", "cudnn")):
+            return "SSIM convolutions"
+        if any(k in n for k in ("sort", "radix", "scan", "cub", "histo")):
+            return "sort/scan (tile binning)"
+        if "adam" in n:
+            return "optimizer"
+        if any(k in n for k in ("gather", "index", "cat", "copy", "slice")):
+            return "gather/cat/copy"
+        if any(k in n for k in ("elementwise", "vectorized", "reduce", "fill")):
+            return "elementwise/reduce"
+        return "other"
+
+    events = [
+        e for e in kernel_prof.key_averages()
+        if getattr(e, "self_device_time_total", 0) > 0
+    ]
+    events.sort(key=lambda e: -e.self_device_time_total)
+    total_us = sum(e.self_device_time_total for e in events)
+
+    lines = [
+        "",
+        "kernel profile  rank={} ws={}   steps={} traced".format(
+            utils.GLOBAL_RANK, utils.WORLD_SIZE, n_steps
+        ),
+        "total GPU self time: {:.2f} ms/step".format(total_us / 1000.0 / n_steps),
+        "",
+        "-- by functional group --",
+        "{:<28} {:>12} {:>8}".format("group", "ms/step", "share"),
+    ]
+    grouped = {}
+    for e in events:
+        g = group_of(e.key)
+        grouped[g] = grouped.get(g, 0.0) + e.self_device_time_total
+    for g, us in sorted(grouped.items(), key=lambda kv: -kv[1]):
+        lines.append("{:<28} {:>12.3f} {:>7.2f}%".format(
+            g, us / 1000.0 / n_steps, 100.0 * us / total_us if total_us else 0.0))
+
+    lines += ["", "-- top 25 kernels by self time --",
+              "{:<72} {:>10} {:>8} {:>7}".format("kernel", "ms/step", "share", "calls")]
+    for e in events[:25]:
+        lines.append("{:<72} {:>10.3f} {:>7.2f}% {:>7d}".format(
+            e.key[:72],
+            e.self_device_time_total / 1000.0 / n_steps,
+            100.0 * e.self_device_time_total / total_us if total_us else 0.0,
+            int(e.count / n_steps) if n_steps else e.count,
+        ))
+
+    text = "\n".join(lines)
+    log_file.write(text + "\n")
+    log_file.flush()
+    if utils.GLOBAL_RANK == 0:
+        print(text, flush=True)
+    out = os.path.join(
+        args.log_folder,
+        "kernel_profile_ws={}_rk={}.txt".format(utils.WORLD_SIZE, utils.GLOBAL_RANK),
+    )
+    with open(out, "w") as f:
+        f.write(text + "\n")
 
 
 def training_report(

@@ -8,6 +8,20 @@ import diff_gaussian_rasterization
 ########################## Utility Functions ##########################
 
 
+def _normal_dynamic_ssim_context_tile_range(
+    tile_rows_l, tile_rows_r, normal_dynamic_ssim_halo=False
+):
+    """Return the render/GT context for one owned tile-row band."""
+
+    tile_rows_l = int(tile_rows_l)
+    tile_rows_r = int(tile_rows_r)
+    if not bool(normal_dynamic_ssim_halo):
+        return tile_rows_l, tile_rows_r
+    # SSIM uses an 11x11 window (radius 5).  One 16-pixel tile row on either
+    # side is therefore sufficient context while keeping routing tile-aligned.
+    return max(0, tile_rows_l - 1), min(int(utils.TILE_Y), tile_rows_r + 1)
+
+
 def strategy_str_to_interval(strategy_str):
     # strategy_str: `T:$l,$r`
     # return: (l, r)
@@ -684,7 +698,13 @@ def get_division_strategy_history(
 class DivisionStrategyFinal:
 
     def __init__(
-        self, camera, world_size, gpu_ids, division_pos, gpu_for_this_camera_tilelr
+        self,
+        camera,
+        world_size,
+        gpu_ids,
+        division_pos,
+        gpu_for_this_camera_tilelr,
+        normal_dynamic_ssim_halo=False,
     ):
         assert world_size > 0, "The world_size must be greater than 0."
         assert (
@@ -717,8 +737,117 @@ class DivisionStrategyFinal:
             self.rank = -1
 
         self.division_pos = division_pos
+        # Stored on the strategy rather than read from the global args so test
+        # strategies remain disjoint even when training enables halo context.
+        self.normal_dynamic_ssim_halo = bool(normal_dynamic_ssim_halo)
+
+    def get_render_tile_range(self, local_rank=None):
+        if local_rank is None:
+            if self.rank < 0:
+                return None
+            local_rank = self.rank
+        local_rank = int(local_rank)
+        if local_rank < 0 or local_rank >= int(self.world_size):
+            raise IndexError("local owner rank is outside this camera strategy")
+        return _normal_dynamic_ssim_context_tile_range(
+            self.division_pos[local_rank],
+            self.division_pos[local_rank + 1],
+            self.normal_dynamic_ssim_halo,
+        )
+
+    def _normal_dynamic_ssim_halo_atomic_bands(self):
+        render_ranges = tuple(
+            self.get_render_tile_range(local_rank)
+            for local_rank in range(self.world_size)
+        )
+        endpoints = tuple(
+            sorted(
+                {0, int(utils.TILE_Y)}
+                | {
+                    int(endpoint)
+                    for tile_range in render_ranges
+                    for endpoint in tile_range
+                }
+            )
+        )
+        endpoint_to_index = {
+            int(endpoint): index for index, endpoint in enumerate(endpoints)
+        }
+        owner_columns = tuple(
+            tuple(
+                range(
+                    endpoint_to_index[int(tile_rows_l)],
+                    endpoint_to_index[int(tile_rows_r)],
+                )
+            )
+            for tile_rows_l, tile_rows_r in render_ranges
+        )
+        return endpoints, owner_columns
+
+    def _normal_dynamic_ssim_halo_local2j_ids(
+        self, means2D, radii, image_height, image_width, cuda_args
+    ):
+        """Select overlapping halo owners through disjoint atomic bands."""
+
+        if int(means2D.shape[0]) == 0:
+            local2j_ids_bool = torch.empty(
+                (0, int(self.world_size)),
+                dtype=torch.bool,
+                device=means2D.device,
+            )
+            return (
+                [
+                    local2j_ids_bool[:, destination].nonzero()
+                    for destination in range(self.world_size)
+                ],
+                local2j_ids_bool,
+            )
+
+        endpoints, owner_columns = self._normal_dynamic_ssim_halo_atomic_bands()
+        atomic_strategy = (
+            torch.tensor(endpoints, dtype=torch.int, device=means2D.device)
+            * utils.TILE_X
+        )
+        atomic_ids_bool = diff_gaussian_rasterization._C.get_local2j_ids_bool(
+            image_height,
+            image_width,
+            self.rank,
+            len(endpoints) - 1,
+            means2D,
+            radii,
+            atomic_strategy,
+            cuda_args,
+        )
+        local2j_ids_bool = torch.zeros(
+            (int(means2D.shape[0]), int(self.world_size)),
+            dtype=torch.bool,
+            device=means2D.device,
+        )
+        for destination, columns in enumerate(owner_columns):
+            for column in columns:
+                local2j_ids_bool[:, destination] |= atomic_ids_bool[:, column]
+        return (
+            [
+                local2j_ids_bool[:, destination].nonzero()
+                for destination in range(self.world_size)
+            ],
+            local2j_ids_bool,
+        )
 
     def get_local2j_ids(self, means2D, radii, raster_settings, cuda_args):
+        if self.normal_dynamic_ssim_halo:
+            if cuda_args.get("mode") != "train":
+                raise RuntimeError(
+                    "normal_dynamic_ssim_halo strategy requires training mode"
+                )
+            if self.world_size > 1 or int(means2D.shape[0]) == 0:
+                return self._normal_dynamic_ssim_halo_local2j_ids(
+                    means2D,
+                    radii,
+                    raster_settings.image_height,
+                    raster_settings.image_width,
+                    cuda_args,
+                )
         dist_global_strategy_tensor = (
             torch.tensor(self.division_pos, dtype=torch.int, device=means2D.device)
             * utils.TILE_X
@@ -775,9 +904,10 @@ class DivisionStrategyFinal:
             return None
         rank = self.gpu_ids.index(utils.GLOBAL_RANK)
 
+        render_tile_l, render_tile_r = self.get_render_tile_range(rank)
         tile_ids_l, tile_ids_r = (
-            self.division_pos[rank] * utils.TILE_X,
-            self.division_pos[rank + 1] * utils.TILE_X,
+            render_tile_l * utils.TILE_X,
+            render_tile_r * utils.TILE_X,
         )
         compute_locally = torch.zeros(
             utils.TILE_Y * utils.TILE_X, dtype=torch.bool, device="cuda"
@@ -849,8 +979,13 @@ class DivisionStrategyHistoryFinal:
         return self.history
 
 
-def start_strategy_final(batched_cameras, strategy_history):
+def start_strategy_final(batched_cameras, strategy_history, mode="test"):
     args = utils.get_args()
+    if mode not in ("train", "test"):
+        raise ValueError("start_strategy_final mode must be train or test")
+    normal_dynamic_ssim_halo = bool(
+        mode == "train" and getattr(args, "normal_dynamic_ssim_halo", False)
+    )
 
     n_tiles_per_image = utils.TILE_Y
     total_tiles = n_tiles_per_image * len(batched_cameras)
@@ -863,8 +998,6 @@ def start_strategy_final(batched_cameras, strategy_history):
             gpu_id = idx // bsz_per_gpu
             gpu_for_this_camera = [gpu_id]
             gpu_for_this_camera_tilelr = [(0, n_tiles_per_image)]
-            gpuid2tasks[gpu_id].append((idx, 0, n_tiles_per_image))
-
             ws_for_this_camera = len(gpu_for_this_camera)
             division_pos_for_this_viewpoint = [0, n_tiles_per_image]
             strategy = DivisionStrategyFinal(
@@ -873,8 +1006,12 @@ def start_strategy_final(batched_cameras, strategy_history):
                 gpu_for_this_camera,
                 division_pos_for_this_viewpoint,
                 gpu_for_this_camera_tilelr,
+                normal_dynamic_ssim_halo=normal_dynamic_ssim_halo,
             )
             batched_strategies.append(strategy)
+            gpuid2tasks[gpu_id].append(
+                (idx, *strategy.get_render_tile_range(0))
+            )
     else:
         batched_accum_heuristic = [
             strategy_history.accum_heuristic[camera.uid] for camera in batched_cameras
@@ -924,7 +1061,6 @@ def start_strategy_final(batched_cameras, strategy_history):
                     min(gpu_tile_r, offset + n_tiles_per_image) - offset,
                 )
                 gpu_for_this_camera_tilelr.append((local_tile_l, local_tile_r))
-                gpuid2tasks[gpu_id].append((idx, local_tile_l, local_tile_r))
 
             ws_for_this_camera = len(gpu_for_this_camera)
             division_pos_for_this_viewpoint = [0] + [
@@ -936,24 +1072,67 @@ def start_strategy_final(batched_cameras, strategy_history):
                 gpu_for_this_camera,
                 division_pos_for_this_viewpoint,
                 gpu_for_this_camera_tilelr,
+                normal_dynamic_ssim_halo=normal_dynamic_ssim_halo,
             )
             batched_strategies.append(strategy)
+            for local_rank, gpu_id in enumerate(gpu_for_this_camera):
+                gpuid2tasks[gpu_id].append(
+                    (idx, *strategy.get_render_tile_range(local_rank))
+                )
     return batched_strategies, gpuid2tasks
+
+
+def _strategy_feedback_value(stats, strategy, args, global_rank):
+    mode = str(getattr(args, "strategy_feedback_mode", "wall_time")).lower()
+    if mode == "wall_time":
+        return (
+            stats["forward_render_time"]
+            + stats["backward_render_time"]
+            + stats["forward_loss_time"] * 2
+        )
+    if mode != "screen_tokens":
+        raise ValueError("unsupported strategy_feedback_mode: {}".format(mode))
+    if global_rank not in strategy.gpu_ids:
+        raise ValueError("screen-token feedback requested on an unassigned rank")
+    local_rank = strategy.gpu_ids.index(global_rank)
+    tile_rows = int(strategy.division_pos[local_rank + 1]) - int(
+        strategy.division_pos[local_rank]
+    )
+    screen_tokens = int(stats["strategy_screen_tokens"])
+    tile_weight = int(
+        getattr(args, "strategy_feedback_screen_token_tile_weight", 1200)
+    )
+    scale = float(
+        getattr(args, "strategy_feedback_screen_token_scale", 0.0002)
+    )
+    return float(screen_tokens + tile_weight * tile_rows) * scale
 
 
 def finish_strategy_final(
     batched_cameras, strategy_history, batched_strategies, batched_statistic_collector
 ):
+    args = utils.get_args()
     batched_running_time = []
     for idx, strategy in enumerate(batched_strategies):
         if utils.GLOBAL_RANK not in strategy.gpu_ids:
             batched_running_time.append(-1.0)
             continue
 
+        stats = batched_statistic_collector[idx]
+        # The loss interval is timed with CUDA events rather than a pair of
+        # host synchronizations inside the loss itself; resolve them here, which
+        # is after backward and immediately before an all_gather that
+        # synchronizes anyway, so reading them costs nothing extra.
+        events = stats.pop("forward_loss_events", None)
+        if events is not None and str(
+            getattr(args, "strategy_feedback_mode", "wall_time")
+        ).lower() == "wall_time":
+            start_event, stop_event = events
+            stop_event.synchronize()
+            stats["forward_loss_time"] = start_event.elapsed_time(stop_event)
+
         batched_running_time.append(
-            batched_statistic_collector[idx]["forward_render_time"]
-            + batched_statistic_collector[idx]["backward_render_time"]
-            + batched_statistic_collector[idx]["forward_loss_time"] * 2
+            _strategy_feedback_value(stats, strategy, args, utils.GLOBAL_RANK)
         )
 
     gpu_camera_running_time = utils.our_allgather_among_cpu_processes_float_list(
@@ -962,8 +1141,6 @@ def finish_strategy_final(
     strategy_history.store_stats(
         batched_cameras, gpu_camera_running_time, batched_strategies
     )
-
-    args = utils.get_args()
 
     if (
         (utils.get_cur_iter() <= args.adjust_strategy_warmp_iterations)

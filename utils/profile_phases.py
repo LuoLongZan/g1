@@ -58,6 +58,10 @@ NESTED_KEYS = [
     "fwd_a2a_collective",  # inside fwd_a2a: the all_to_all calls themselves
     "fwd_a2a_unpack",      # inside fwd_a2a: split + cat of received buffers
     "bwd_a2a_collective",  # inside backward: the autograd all_to_all
+    # Only present under --profile_imbalance: a barrier placed right before the
+    # forward collective.  It measures how long this rank waits for the slowest
+    # rank, which is otherwise hidden inside fwd_a2a_collective.
+    "fwd_a2a_wait",
 ]
 
 # Phase / nested keys counted as communication for the comm share.
@@ -107,6 +111,7 @@ class PhaseProfiler:
 
     def __init__(self, args):
         self.enabled = bool(getattr(args, "profile_phases", False))
+        self.measure_imbalance = bool(getattr(args, "profile_imbalance", False))
         self.warmup_batches = int(getattr(args, "profile_warmup_batches", 20))
         self.max_batches = int(getattr(args, "profile_max_batches", -1))
         self.out_path = getattr(args, "profile_output", "") or None
@@ -230,6 +235,22 @@ class PhaseProfiler:
         span.stop_event.record()
         span.cpu_stop = time.perf_counter()
         span.closed = True
+
+    def barrier_to_split_wait(self, key="fwd_a2a_wait"):
+        """Time a barrier so a following collective measures transfer only.
+
+        A collective's duration includes however long this rank sat idle waiting
+        for the slowest participant, so on its own it cannot say whether the
+        cost is the network or load imbalance.  Under ``--profile_imbalance`` a
+        barrier is timed here: it absorbs the skew, and whatever the collective
+        reports afterwards is transfer.  No-op unless the flag is set, because
+        the barrier itself destroys overlap.
+        """
+        if not self.enabled or not self.recording or not self.measure_imbalance:
+            return
+        self.start_nested(key)
+        torch.distributed.barrier(group=utils.DEFAULT_GROUP)
+        self.stop_nested(key)
 
     def mark_backward_a2a(self, send_tensors, recv_tensors,
                           key="bwd_a2a_collective"):

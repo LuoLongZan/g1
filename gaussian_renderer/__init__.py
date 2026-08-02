@@ -12,6 +12,7 @@
 import torch
 import math
 from diff_gaussian_rasterization import (
+    flush_deferred_rasterizer_timers,
     GaussianRasterizationSettings,
     GaussianRasterizer,
 )
@@ -27,6 +28,50 @@ from scene.gaussian_model import GaussianModel
 import utils.general_utils as utils
 from utils import profile_phases
 import torch.distributed.nn.functional as dist_func
+
+
+def _rasterizer_optimization_cuda_args(args):
+    """Return the explicit native switches used by every rasterizer call."""
+
+    backward_mode = str(
+        getattr(args, "rasterizer_backward_mode", "warp")
+    ).lower()
+    return {
+        "rasterizer_warp_reduce_backward": backward_mode == "warp",
+        "rasterizer_block_reduce_backward": backward_mode == "block",
+        "rasterizer_opacity_aware_support_cull": bool(
+            getattr(args, "rasterizer_opacity_aware_support_cull", False)
+        ),
+        "rasterizer_contribution_bitset": bool(
+            getattr(args, "rasterizer_contribution_bitset", False)
+        ),
+        "rasterizer_active_intersection_compaction": bool(
+            getattr(args, "rasterizer_active_intersection_compaction", False)
+        ),
+        "rasterizer_timer_fast_path": bool(
+            getattr(args, "rasterizer_timer_fast_path", False)
+        ),
+        "skip_unused_strategy_stats": bool(
+            getattr(args, "skip_unused_strategy_stats", False)
+        ),
+        "rasterizer_skip_unused_output_stats": bool(
+            getattr(args, "rasterizer_skip_unused_output_stats", False)
+        ),
+    }
+
+
+def _cat_rows_preserving_empty_autograd(parts, empty_sources):
+    """Concatenate row tensors without detaching an all-empty collective edge."""
+
+    if parts:
+        if len(parts) == 1:
+            return parts[0].contiguous()
+        return torch.cat(parts, dim=0).contiguous()
+    if not empty_sources:
+        raise ValueError("all-empty row concatenation requires source tensors")
+    return torch.cat(
+        [tensor[:0] for tensor in empty_sources], dim=0
+    ).contiguous()
 
 
 def get_cuda_args(strategy, mode="train"):  # "test"
@@ -61,6 +106,7 @@ def get_cuda_args(strategy, mode="train"):  # "test"
         "avoid_pixel_all2all": avoid_pixel_all2all,
         "stats_collector": {},
     }
+    cuda_args.update(_rasterizer_optimization_cuda_args(args))
     return cuda_args
 
 
@@ -537,6 +583,7 @@ def get_cuda_args_final(strategy, mode="train"):
         "avoid_pixel_all2all": False,
         "stats_collector": {},
     }
+    cuda_args.update(_rasterizer_optimization_cuda_args(args))
     return cuda_args
 
 
@@ -594,7 +641,13 @@ def all_to_all_communication_final(
     if prof is not None:
         prof.stop_nested("fwd_a2a_sizes")
 
+    # Row counts this rank sends, already on the host from the size exchange
+    # above, so consulting them costs nothing and needs no new synchronization.
+    send_counts = local_to_gpuj_camk_size
+
     def one_all_to_all(batched_tensors, use_function_version=False):
+        row_shape = batched_tensors[0].shape[1:]
+        dtype = batched_tensors[0].dtype
         if prof is not None:
             prof.start_nested("fwd_a2a_pack")
         tensor_to_rki = []
@@ -602,23 +655,40 @@ def all_to_all_communication_final(
         for i in range(utils.DEFAULT_GROUP.size()):
             tensor_to_rki_list = []
             tensor_from_rki_size = 0
+            recv_sizes_from_i = gpui_to_gpuj_imgk_size[i][utils.DEFAULT_GROUP.rank()]
             for k in range(num_cameras):
+                tensor_from_rki_size += recv_sizes_from_i[k]
+                # Whenever bsz >= world_size the division sends each camera to
+                # a single rank, so most (peer, camera) pairs are empty.  A
+                # gather on an empty index still costs a kernel launch and a
+                # zero-row tensor for cat to walk, which at ws=16/bsz=16 is 240
+                # of the 256 pairs.  Skipping them leaves the concatenation
+                # result unchanged.
+                if send_counts[i][k] == 0:
+                    continue
                 tensor_to_rki_list.append(
                     batched_tensors[k][local_to_gpuj_camk_send_ids[i][k]]
                 )
-                tensor_from_rki_size += gpui_to_gpuj_imgk_size[i][
-                    utils.DEFAULT_GROUP.rank()
-                ][k]
-            tensor_to_rki.append(torch.cat(tensor_to_rki_list, dim=0).contiguous())
+            # cat of one tensor still copies; with zero or one contributor the
+            # copy has no reason to exist.
+            # The all-empty fallback keeps a differentiable edge into the
+            # functional all-to-all.  A fresh empty tensor can make this rank
+            # skip the transpose collective while peers still enter it.
+            packed = _cat_rows_preserving_empty_autograd(
+                tensor_to_rki_list, batched_tensors
+            )
+            tensor_to_rki.append(packed)
             tensor_from_rki.append(
                 torch.empty(
-                    (tensor_from_rki_size,) + batched_tensors[0].shape[1:],
-                    dtype=batched_tensors[0].dtype,
+                    (tensor_from_rki_size,) + row_shape,
+                    dtype=dtype,
                     device="cuda",
                 )
             )
         if prof is not None:
             prof.stop_nested("fwd_a2a_pack")
+            # Diagnostic only: separates straggler wait from transfer time.
+            prof.barrier_to_split_wait()
             prof.start_nested("fwd_a2a_collective")
 
         if (
@@ -648,13 +718,29 @@ def all_to_all_communication_final(
                 gpui_to_gpuj_imgk_size[i][utils.DEFAULT_GROUP.rank()], dim=0
             )
 
+        # Mirror of the pack side: this rank receives rows for a given camera
+        # only from peers holding gaussians that land in its tiles, so most
+        # slices are empty.  Concatenating just the non-empty ones yields an
+        # identical tensor.  Nothing is detached by this: a zero-row slice
+        # contributes no gradient either way.
+        my_rank = utils.DEFAULT_GROUP.rank()
         tensors_per_camera = []
         for k in range(num_cameras):
+            parts = [
+                tensor_from_rki[i][k]
+                for i in range(utils.DEFAULT_GROUP.size())
+                if gpui_to_gpuj_imgk_size[i][my_rank][k] > 0
+            ]
+            # Retain every functional all-to-all output in the autograd graph
+            # even when this camera receives zero rows globally.
             tensors_per_camera.append(
-                torch.cat(
-                    [tensor_from_rki[i][k] for i in range(utils.DEFAULT_GROUP.size())],
-                    dim=0,
-                ).contiguous()
+                _cat_rows_preserving_empty_autograd(
+                    parts,
+                    [
+                        tensor_from_rki[i][k]
+                        for i in range(utils.DEFAULT_GROUP.size())
+                    ],
+                )
             )
         if prof is not None:
             prof.stop_nested("fwd_a2a_unpack")
@@ -988,6 +1074,10 @@ def distributed_preprocess3dgs_and_all2all_final(
         timers.stop("forward_preprocess_gaussians")
 
     if utils.DEFAULT_GROUP.size() == 1:
+        for cuda_args, means2D in zip(batched_cuda_args, batched_means2D):
+            cuda_args["stats_collector"]["strategy_screen_tokens"] = int(
+                means2D.shape[0]
+            )
         batched_screenspace_pkg = {
             "batched_locally_preprocessed_mean2D": batched_means2D,
             "batched_locally_preprocessed_visibility_filter": [
@@ -1040,6 +1130,15 @@ def distributed_preprocess3dgs_and_all2all_final(
         batched_cuda_args,
         batched_strategies,
     )
+    # The received projected-row count is the exact local screen-token load
+    # for this camera owner.  It is deterministic for a fixed route and avoids
+    # using accelerated kernel wall time as future partition feedback.
+    for cuda_args, redistributed in zip(
+        batched_cuda_args, batched_means2D_redistributed
+    ):
+        cuda_args["stats_collector"]["strategy_screen_tokens"] = int(
+            redistributed.shape[0]
+        )
     utils.check_initial_gpu_memory_usage("after forward_all_to_all_communication")
     if timers is not None:
         timers.stop("forward_all_to_all_communication")
@@ -1172,6 +1271,10 @@ def gsplat_distributed_preprocess3dgs_and_all2all_final(
         timers.stop("forward_preprocess_gaussians")
 
     if utils.DEFAULT_GROUP.size() == 1:
+        for camera_id, cuda_args in enumerate(batched_cuda_args):
+            cuda_args["stats_collector"]["strategy_screen_tokens"] = int(
+                batched_means2D[camera_id].shape[0]
+            )
         batched_screenspace_pkg = {
             "image_height": image_height,
             "image_width": image_width,
@@ -1217,6 +1320,12 @@ def gsplat_distributed_preprocess3dgs_and_all2all_final(
     ) = gsplat_all_to_all_communication_final(
         batched_screenspace_params, batched_cuda_args, batched_strategies
     )
+    for cuda_args, redistributed in zip(
+        batched_cuda_args, batched_means2D_redistributed
+    ):
+        cuda_args["stats_collector"]["strategy_screen_tokens"] = int(
+            redistributed.shape[0]
+        )
     utils.check_initial_gpu_memory_usage("after forward_all_to_all_communication")
     if timers is not None:
         timers.stop("forward_all_to_all_communication")
@@ -1239,6 +1348,49 @@ def gsplat_distributed_preprocess3dgs_and_all2all_final(
     }
 
     return batched_screenspace_pkg
+
+
+def _normal_dynamic_ssim_halo_empty_rendered_image(
+    rasterizer,
+    compute_locally,
+    means2D,
+    conic_opacity,
+    rgb,
+):
+    """Materialize the correct background for an empty halo destination."""
+
+    if compute_locally is None or int(compute_locally.ndim) != 2:
+        raise ValueError("empty SSIM-halo render requires a 2-D tile mask")
+    if any(int(tensor.shape[0]) != 0 for tensor in (means2D, conic_opacity, rgb)):
+        raise ValueError("empty SSIM-halo render requires zero routed rows")
+
+    settings = rasterizer.raster_settings
+    image_height = int(settings.image_height)
+    image_width = int(settings.image_width)
+    background = settings.bg
+    if not torch.is_tensor(background):
+        raise TypeError("empty SSIM-halo render requires a tensor background")
+
+    pixel_mask = compute_locally.repeat_interleave(
+        int(utils.BLOCK_Y), dim=0
+    ).repeat_interleave(int(utils.BLOCK_X), dim=1)
+    pixel_mask = pixel_mask[:image_height, :image_width]
+    background = background.to(device=rgb.device, dtype=rgb.dtype).reshape(
+        int(rgb.shape[1]), 1, 1
+    )
+    rendered_image = torch.where(
+        pixel_mask.unsqueeze(0),
+        background,
+        torch.zeros(
+            (int(rgb.shape[1]), image_height, image_width),
+            dtype=rgb.dtype,
+            device=rgb.device,
+        ),
+    )
+    # Keep all differentiable empty A2A fields in the graph so their transpose
+    # collective still participates during backward.
+    graph_anchor = (means2D.sum() + conic_opacity.sum() + rgb.sum()) * 0.0
+    return rendered_image + graph_anchor
 
 
 def render_final(batched_screenspace_pkg, batched_strategies, tile_size=16):
@@ -1267,6 +1419,13 @@ def render_final(batched_screenspace_pkg, batched_strategies, tile_size=16):
 
         rasterizer = batched_screenspace_pkg["batched_rasterizers"][cam_id]
         cuda_args = batched_screenspace_pkg["batched_cuda_args"][cam_id]
+        normal_dynamic_ssim_halo = bool(
+            getattr(strategy, "normal_dynamic_ssim_halo", False)
+        )
+        if normal_dynamic_ssim_halo and cuda_args.get("mode") != "train":
+            raise RuntimeError(
+                "normal_dynamic_ssim_halo strategy requires training mode"
+            )
         means2D_redistributed = batched_screenspace_pkg[
             "batched_means2D_redistributed"
         ][cam_id]
@@ -1284,12 +1443,24 @@ def render_final(batched_screenspace_pkg, batched_strategies, tile_size=16):
         # render
         if timers is not None:
             timers.start("forward_render_gaussians")
-        if means2D_redistributed.shape[0] < 10:
+        redistributed_rows = int(means2D_redistributed.shape[0])
+        if redistributed_rows < 10 and not normal_dynamic_ssim_halo:
             # That means we do not have enough gaussians locally for rendering, that mainly happens because of insufficient initial points.
             rendered_image = (
                 means2D_redistributed.sum()
                 + conic_opacity_redistributed.sum()
                 + rgb_redistributed.sum()
+            )
+            cuda_args["stats_collector"]["forward_render_time"] = 0.0
+            cuda_args["stats_collector"]["backward_render_time"] = 0.0
+            cuda_args["stats_collector"]["forward_loss_time"] = 0.0
+        elif redistributed_rows == 0:
+            rendered_image = _normal_dynamic_ssim_halo_empty_rendered_image(
+                rasterizer,
+                compute_locally,
+                means2D_redistributed,
+                conic_opacity_redistributed,
+                rgb_redistributed,
             )
             cuda_args["stats_collector"]["forward_render_time"] = 0.0
             cuda_args["stats_collector"]["backward_render_time"] = 0.0

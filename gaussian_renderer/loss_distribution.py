@@ -2533,27 +2533,38 @@ def load_camera_from_cpu_to_all_gpu(batched_cameras, batched_strategies, gpuid2t
     timers.stop("scatter_gt_image")
 
 
-def final_system_loss_computation(
-    image, viewpoint_cam, compute_locally, strategy, statistic_collector
+def _final_loss_timing_start():
+    if bool(getattr(utils.get_args(), "skip_unused_strategy_stats", False)):
+        return None
+    start_event = torch.cuda.Event(enable_timing=True)
+    stop_event = torch.cuda.Event(enable_timing=True)
+    start_event.record()
+    return start_event, stop_event
+
+
+def _final_loss_timing_stop(events, statistic_collector):
+    if events is None:
+        return
+    events[1].record()
+    statistic_collector["forward_loss_events"] = events
+
+
+def final_system_loss_computation_for_tile_range(
+    image,
+    viewpoint_cam,
+    tile_ids_l,
+    tile_ids_r,
+    statistic_collector,
 ):
     timers = utils.get_timers()
-    args = utils.get_args()
 
     timers.start("prepare_image_rect_and_mask")
-    assert (
-        utils.GLOBAL_RANK in strategy.gpu_ids
-    ), "The current gpu must be used to render this camera."
-    rank = strategy.gpu_ids.index(utils.GLOBAL_RANK)
-    tile_ids_l, tile_ids_r = (
-        strategy.division_pos[rank],
-        strategy.division_pos[rank + 1],
-    )
     coverage_min_y, coverage_max_y = get_coverage_y_min_max(tile_ids_l, tile_ids_r)
 
     local_image_rect = image[:, coverage_min_y:coverage_max_y, :].contiguous()
-    local_image_rect_pixels_compute_locally = torch.ones(
-        (coverage_max_y - coverage_min_y, utils.IMG_W), dtype=torch.bool, device="cuda"
-    )
+    # Every pixel of this rect is this rank's to compute, so the mask would be
+    # all ones.  Passing None instead skips a (H, W) allocation, an elementwise
+    # multiply in forward, and a broadcast node in backward, for both losses.
     timers.stop("prepare_image_rect_and_mask")
 
     # Move partial image_gt which is needed to GPU.
@@ -2563,26 +2574,113 @@ def final_system_loss_computation(
 
     # Loss computation
     timers.start("local_loss_computation")
-    torch.cuda.synchronize()
-    start_time = time.time()
+    events = _final_loss_timing_start()
     pixelwise_Ll1 = pixelwise_l1_with_mask(
-        local_image_rect, local_image_rect_gt, local_image_rect_pixels_compute_locally
+        local_image_rect, local_image_rect_gt, None
     )
     Ll1 = pixelwise_Ll1.sum() / (utils.get_num_pixels() * 3)
     # utils.check_initial_gpu_memory_usage("after l1_loss")
     pixelwise_ssim_loss = pixelwise_ssim_with_mask(
-        local_image_rect, local_image_rect_gt, local_image_rect_pixels_compute_locally
+        local_image_rect, local_image_rect_gt, None
     )
     ssim_loss = pixelwise_ssim_loss.sum() / (utils.get_num_pixels() * 3)
 
-    torch.cuda.synchronize()
-    statistic_collector["forward_loss_time"] = (time.time() - start_time) * 1000
+    _final_loss_timing_stop(events, statistic_collector)
     # utils.check_initial_gpu_memory_usage("after ssim_loss")
     timers.stop(
         "local_loss_computation"
     )  # measure time before allreduce, so that we can get the real local time.
 
     return Ll1, ssim_loss
+
+
+def final_system_loss_computation_for_tile_range_with_context(
+    image,
+    viewpoint_cam,
+    core_tile_l,
+    core_tile_r,
+    context_tile_l,
+    context_tile_r,
+    statistic_collector,
+):
+    """Compute core-row loss from a render carrying one-tile SSIM context."""
+
+    timers = utils.get_timers()
+    core_y_l, core_y_r = get_coverage_y_min_max(core_tile_l, core_tile_r)
+    context_y_l, context_y_r = get_coverage_y_min_max(
+        context_tile_l, context_tile_r
+    )
+    if not (context_y_l <= core_y_l < core_y_r <= context_y_r):
+        raise ValueError("SSIM halo context does not contain its owned core")
+
+    timers.start("prepare_image_rect_and_mask")
+    prediction_context = image[:, context_y_l:context_y_r, :].contiguous()
+    core_l = core_y_l - context_y_l
+    core_r = core_y_r - context_y_l
+    timers.stop("prepare_image_rect_and_mask")
+
+    timers.start("prepare_gt_image")
+    gt_context = torch.clamp(viewpoint_cam.original_image / 255.0, 0.0, 1.0)
+    if tuple(prediction_context.shape) != tuple(gt_context.shape):
+        raise ValueError(
+            "SSIM halo prediction/GT context mismatch: {} vs {}".format(
+                tuple(prediction_context.shape), tuple(gt_context.shape)
+            )
+        )
+    timers.stop("prepare_gt_image")
+
+    timers.start("local_loss_computation")
+    events = _final_loss_timing_start()
+    pixelwise_l1 = pixelwise_l1_with_mask(
+        prediction_context[:, core_l:core_r, :],
+        gt_context[:, core_l:core_r, :],
+        None,
+    )
+    Ll1 = pixelwise_l1.sum() / (utils.get_num_pixels() * 3)
+
+    # Compute SSIM on the context, then retain only core centers.  The one-tile
+    # halo is wider than the five-pixel SSIM radius, so these values match a
+    # full-camera convolution including at dynamic partition boundaries.
+    pixelwise_ssim = pixelwise_ssim_with_mask(
+        prediction_context, gt_context, None
+    )
+    ssim_loss = pixelwise_ssim[:, core_l:core_r, :].sum() / (
+        utils.get_num_pixels() * 3
+    )
+    _final_loss_timing_stop(events, statistic_collector)
+    timers.stop("local_loss_computation")
+    return Ll1, ssim_loss
+
+
+def final_system_loss_computation(
+    image, viewpoint_cam, compute_locally, strategy, statistic_collector
+):
+    assert (
+        utils.GLOBAL_RANK in strategy.gpu_ids
+    ), "The current gpu must be used to render this camera."
+    rank = strategy.gpu_ids.index(utils.GLOBAL_RANK)
+    tile_ids_l, tile_ids_r = (
+        strategy.division_pos[rank],
+        strategy.division_pos[rank + 1],
+    )
+    if not bool(getattr(strategy, "normal_dynamic_ssim_halo", False)):
+        return final_system_loss_computation_for_tile_range(
+            image,
+            viewpoint_cam,
+            tile_ids_l,
+            tile_ids_r,
+            statistic_collector,
+        )
+    context_tile_l, context_tile_r = strategy.get_render_tile_range(rank)
+    return final_system_loss_computation_for_tile_range_with_context(
+        image,
+        viewpoint_cam,
+        tile_ids_l,
+        tile_ids_r,
+        context_tile_l,
+        context_tile_r,
+        statistic_collector,
+    )
 
 
 def batched_loss_computation(
