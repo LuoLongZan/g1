@@ -271,6 +271,22 @@ bash exp/comm_bottleneck_2n16_20260802/launch_profile_arm.sh grad_normal 29847 \
 
 ## 距离论文级完整成果还差什么
 
+### 2026-08-03 fused-only 因果复验
+
+后续复验剥离了 `--compact_single_owner_route`，只保留
+`--fused_screen_exchange`，并重新完成 `B1 -> C1 -> C2 -> B2`。结果为：
+
+- critical-step mean `72.472211 -> 72.285099 ms`，仅 `1.002589x`，arm 区间重叠；
+- apparent communication `14.787019 -> 12.626737 ms`，下降 `14.61%`；
+- pack 下降 `48.84%`，backward collective 下降 `27.37%`；
+- fused-only candidate-repeat 梯度失败 key 从完整候选的 `262` 降到 `205`，最坏 ratio
+  从 `359.65x` 降到 `24.06x`，但严格门仍失败。
+
+这项消融说明：纯 collective/schema fusion 能减少通信 phase，却不足以稳定缩短
+critical path；完整 SAGE 的 visibility-invariant route reuse 是将 phase 节省转化为
+端到端收益的协同部分，同时也是当前数值离群需要继续定位的边界。完整证据和复现命令见
+`exp/comm_bottleneck_2n16_20260803/RESULTS.md`。
+
 当前已经具备可写成论文方法节和机制实验的原型：明确的问题分解、SAGE 方法、端到端稳定正收益、通信 phase 的显著下降、正负消融和严格失败边界。但要成为论文主结论，至少还需要：
 
 1. 找到 candidate repeat 在 `iteration=993, rank=7, row=73324` 放大分歧的根因，修复后重新完成同一 frozen `B1 -> C1 -> C2 -> B2` 和全秩梯度门禁；

@@ -254,7 +254,7 @@ def get_first_rank_on_cur_node():
     return first_rank_in_node
 
 
-def our_allgather_among_cpu_processes_float_list(data, group):
+def our_allgather_among_cpu_processes_float_list(data, group, profiler=None):
     ## official implementation: torch.distributed.all_gather_object()
     # all_data = [None for _ in range(group.size())]
     # torch.distributed.all_gather_object(all_data, data, group=group)
@@ -264,16 +264,26 @@ def our_allgather_among_cpu_processes_float_list(data, group):
     assert isinstance(data, list) and isinstance(
         data[0], float
     ), "data should be a list of float"
+    if profiler is not None:
+        profiler.start_nested("finish_stats_tensorize")
     data_gpu = torch.tensor(data, dtype=torch.float32, device="cuda")
     all_data_gpu = torch.empty(
         (group.size(), len(data_gpu)), dtype=torch.float32, device="cuda"
     )
+    if profiler is not None:
+        profiler.stop_nested("finish_stats_tensorize")
+        profiler.start_nested("finish_stats_collective")
     if group.size() > 1:
         torch.distributed.all_gather_into_tensor(all_data_gpu, data_gpu, group=group)
     else:
         all_data_gpu = data_gpu.unsqueeze(0)
+    if profiler is not None:
+        profiler.stop_nested("finish_stats_collective")
+        profiler.start_nested("finish_stats_d2h")
 
     all_data = all_data_gpu.cpu().tolist()
+    if profiler is not None:
+        profiler.stop_nested("finish_stats_d2h")
     return all_data
 
 

@@ -1,3 +1,21 @@
+> [!IMPORTANT]
+> **Research fork / 研究分支**
+>
+> This repository publishes Luo Longzan's composable Grendel-GS optimization
+> work. On a frozen 2-node/16-H20 DL3DV032 quick-paired contract, the combined
+> candidate reduced the critical-step mean from `168.229673 ms` to
+> `76.186809 ms` (`2.20812x`; median `2.28899x`). The complete short-run
+> makespan speedup was `1.73499x`. This is a performance result, **not a strict
+> lossless claim**: densification was disabled and the full gradient/quality
+> gates were not completed.
+>
+> 中文实现、证据边界、代码导航与独立优化合并方法见
+> [`docs/PUBLIC_FUSION_AND_MERGE_GUIDE_ZH.md`](docs/PUBLIC_FUSION_AND_MERGE_GUIDE_ZH.md)。
+> 融合候选设计见
+> [`docs/combined-optimization-candidate.md`](docs/combined-optimization-candidate.md)，
+> 原版对照数据见
+> [`exp/original_to_combined_quick_2n16_20260801_234210/RESULTS.md`](exp/original_to_combined_quick_2n16_20260801_234210/RESULTS.md)。
+
 <p align="center">
     <!-- license badge -->
     <a href="https://github.com/nerfstudio-project/nerfstudio/blob/master/LICENSE">

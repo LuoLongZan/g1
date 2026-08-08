@@ -2,10 +2,13 @@
 """CPU and ABI contract tests for the combined optimization profile."""
 
 import io
+import json
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -39,12 +42,14 @@ from gaussian_renderer.loss_distribution import (  # noqa: E402
 from gaussian_renderer.workload_division import (  # noqa: E402
     DivisionStrategyFinal,
     _strategy_feedback_value,
+    finish_strategy_final,
 )
 from scene.gaussian_model import GaussianModel  # noqa: E402
 import utils.general_utils as utils  # noqa: E402
 from utils.timer import Timer  # noqa: E402
 from utils.gaussian_gradient_snapshot import (  # noqa: E402
     gradient_snapshot_config_from_env,
+    maybe_save_gaussian_gradient_snapshot,
     parse_snapshot_iterations,
 )
 
@@ -237,6 +242,11 @@ class CombinedOptimizationContracts(unittest.TestCase):
     def test_gradient_snapshot_configuration_is_default_off(self):
         self.assertEqual(parse_snapshot_iterations("1,513,993,1009"), {1, 513, 993, 1009})
         self.assertIsNone(gradient_snapshot_config_from_env({}))
+        self.assertIsNone(
+            gradient_snapshot_config_from_env(
+                {"GRENDEL_GAUSSIAN_GRAD_SEQUENCE_ID": "ignored_when_disabled"}
+            )
+        )
         self.assertEqual(
             gradient_snapshot_config_from_env(
                 {
@@ -246,6 +256,100 @@ class CombinedOptimizationContracts(unittest.TestCase):
             ),
             {"iterations": {1, 513}, "mode": "dump"},
         )
+
+    def test_gradient_snapshot_complete_identity_is_written_to_common_metadata(self):
+        identity = {
+            "sequence_id": "strict-gradient-4n32.20260803",
+            "arm_role": "C1",
+            "run_id": "candidate_repeat_01",
+            "implementation_sha256": "a" * 64,
+            "launch_contract_sha256": "0" * 64,
+        }
+        environ = {
+            "GRENDEL_GAUSSIAN_GRAD_SNAPSHOT_ITERS": "1",
+            "GRENDEL_GAUSSIAN_GRAD_SNAPSHOT_MODE": "dump",
+            "GRENDEL_GAUSSIAN_GRAD_SEQUENCE_ID": identity["sequence_id"],
+            "GRENDEL_GAUSSIAN_GRAD_ARM_ROLE": identity["arm_role"],
+            "GRENDEL_GAUSSIAN_GRAD_RUN_ID": identity["run_id"],
+            "GRENDEL_GAUSSIAN_GRAD_IMPLEMENTATION_SHA256": identity[
+                "implementation_sha256"
+            ],
+            "GRENDEL_GAUSSIAN_GRAD_LAUNCH_CONTRACT_SHA256": identity[
+                "launch_contract_sha256"
+            ],
+        }
+        config = gradient_snapshot_config_from_env(environ)
+        self.assertEqual(config["identity"], identity)
+
+        parameter = nn.Parameter(torch.tensor([1.0, 2.0]))
+        parameter.grad = torch.tensor([0.25, -0.5])
+        optimizer = torch.optim.SGD(
+            [{"params": [parameter], "name": "xyz"}], lr=0.1
+        )
+        with tempfile.TemporaryDirectory() as model_path:
+            manifest_path = maybe_save_gaussian_gradient_snapshot(
+                config,
+                optimizer,
+                model_path=model_path,
+                iteration=1,
+                rank=0,
+                world_size=32,
+                batch_size=32,
+                normalization="bsz",
+            )
+            with open(manifest_path, "r", encoding="utf-8") as handle:
+                manifest = json.load(handle)
+            payload = torch.load(
+                Path(manifest_path).with_suffix(".pt"),
+                map_location="cpu",
+                weights_only=True,
+            )
+        for field, value in identity.items():
+            self.assertEqual(manifest[field], value)
+            self.assertEqual(payload[field], value)
+        self.assertNotIn("identity", manifest)
+        self.assertNotIn("identity", payload)
+
+    def test_gradient_snapshot_identity_rejects_partial_configuration(self):
+        with self.assertRaisesRegex(ValueError, "requires all five variables"):
+            gradient_snapshot_config_from_env(
+                {
+                    "GRENDEL_GAUSSIAN_GRAD_SNAPSHOT_ITERS": "1",
+                    "GRENDEL_GAUSSIAN_GRAD_SEQUENCE_ID": "sequence_01",
+                    "GRENDEL_GAUSSIAN_GRAD_ARM_ROLE": "B1",
+                }
+            )
+
+    def test_gradient_snapshot_identity_rejects_illegal_values(self):
+        valid = {
+            "GRENDEL_GAUSSIAN_GRAD_SNAPSHOT_ITERS": "1",
+            "GRENDEL_GAUSSIAN_GRAD_SEQUENCE_ID": "sequence_01",
+            "GRENDEL_GAUSSIAN_GRAD_ARM_ROLE": "B1",
+            "GRENDEL_GAUSSIAN_GRAD_RUN_ID": "run-01",
+            "GRENDEL_GAUSSIAN_GRAD_IMPLEMENTATION_SHA256": "a" * 64,
+            "GRENDEL_GAUSSIAN_GRAD_LAUNCH_CONTRACT_SHA256": "b" * 64,
+        }
+        invalid_cases = {
+            "unsafe sequence ID": (
+                "GRENDEL_GAUSSIAN_GRAD_SEQUENCE_ID",
+                "../sequence",
+            ),
+            "unsafe run ID": ("GRENDEL_GAUSSIAN_GRAD_RUN_ID", "run id"),
+            "unknown role": ("GRENDEL_GAUSSIAN_GRAD_ARM_ROLE", "baseline"),
+            "uppercase implementation sha": (
+                "GRENDEL_GAUSSIAN_GRAD_IMPLEMENTATION_SHA256",
+                "A" * 64,
+            ),
+            "short launch-contract sha": (
+                "GRENDEL_GAUSSIAN_GRAD_LAUNCH_CONTRACT_SHA256",
+                "b" * 63,
+            ),
+        }
+        for label, (env_name, value) in invalid_cases.items():
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                environ = dict(valid)
+                environ[env_name] = value
+                gradient_snapshot_config_from_env(environ)
 
     def test_combined_profile_keeps_normal_dynamic_feedback(self):
         args = _parser().parse_args(["--combined_optimizations"])
@@ -368,6 +472,135 @@ class CombinedOptimizationContracts(unittest.TestCase):
                 {"strategy_screen_tokens": 100}, strategy, feedback_args, 5
             ),
             0.5,
+        )
+
+    def test_finish_strategy_profiler_splits_control_plane(self):
+        class FakeProfiler:
+            enabled = True
+            recording = True
+
+            def __init__(self):
+                self.events = []
+
+            def start_nested(self, key):
+                self.events.append(("start", key))
+
+            def stop_nested(self, key):
+                self.events.append(("stop", key))
+
+        class FakeHistory:
+            def __init__(self):
+                self.calls = []
+
+            def store_stats(self, *args):
+                self.calls.append(args)
+
+        args = SimpleNamespace(
+            strategy_feedback_mode="screen_tokens",
+            strategy_feedback_screen_token_tile_weight=1200,
+            strategy_feedback_screen_token_scale=0.0002,
+            adjust_strategy_warmp_iterations=64,
+            critical_path_elastic_routing=False,
+            no_heuristics_update=False,
+            bsz=2,
+            heuristic_decay=0.0,
+        )
+        utils.set_args(args)
+        utils.set_cur_iter(1)
+        utils.set_img_size(1080, 1920)
+        profiler = FakeProfiler()
+        history = FakeHistory()
+        strategy = SimpleNamespace(gpu_ids=[0], division_pos=[0, 4])
+        stats = [{"strategy_screen_tokens": 100}]
+        gathered = [[0.98], [-1.0]]
+
+        def fake_allgather(_data, _group, profiler=None):
+            for key in (
+                "finish_stats_tensorize",
+                "finish_stats_collective",
+                "finish_stats_d2h",
+            ):
+                profiler.start_nested(key)
+                profiler.stop_nested(key)
+            return gathered
+
+        with patch(
+            "gaussian_renderer.workload_division.profile_phases.get_profiler",
+            return_value=profiler,
+        ), patch.object(
+            utils,
+            "our_allgather_among_cpu_processes_float_list",
+            side_effect=fake_allgather,
+        ):
+            finish_strategy_final(
+                [SimpleNamespace(uid=7)], history, [strategy], stats
+            )
+        self.assertEqual(len(history.calls), 1)
+        self.assertIs(history.calls[0][1], gathered)
+        self.assertEqual(
+            profiler.events,
+            [
+                ("start", "finish_feedback_prepare"),
+                ("stop", "finish_feedback_prepare"),
+                ("start", "finish_stats_allgather"),
+                ("start", "finish_stats_tensorize"),
+                ("stop", "finish_stats_tensorize"),
+                ("start", "finish_stats_collective"),
+                ("stop", "finish_stats_collective"),
+                ("start", "finish_stats_d2h"),
+                ("stop", "finish_stats_d2h"),
+                ("stop", "finish_stats_allgather"),
+                ("start", "finish_history_store"),
+                ("stop", "finish_history_store"),
+            ],
+        )
+
+    def test_finish_allgather_helper_records_real_span_order(self):
+        class FakeProfiler:
+            def __init__(self):
+                self.events = []
+
+            def start_nested(self, key):
+                self.events.append(("start", key))
+
+            def stop_nested(self, key):
+                self.events.append(("stop", key))
+
+        class OneRankGroup:
+            @staticmethod
+            def size():
+                return 1
+
+        profiler = FakeProfiler()
+        real_tensor = torch.tensor
+        real_empty = torch.empty
+
+        def cpu_tensor(*args, **kwargs):
+            kwargs.pop("device", None)
+            return real_tensor(*args, **kwargs)
+
+        def cpu_empty(*args, **kwargs):
+            kwargs.pop("device", None)
+            return real_empty(*args, **kwargs)
+
+        with patch.object(torch, "tensor", side_effect=cpu_tensor), patch.object(
+            torch, "empty", side_effect=cpu_empty
+        ):
+            gathered = utils.our_allgather_among_cpu_processes_float_list(
+                [1.25, 2.5], OneRankGroup(), profiler=profiler
+            )
+
+        self.assertEqual(gathered, [[1.25, 2.5]])
+        self.assertEqual(
+            profiler.events,
+            [
+                ("start", "finish_stats_tensorize"),
+                ("stop", "finish_stats_tensorize"),
+                ("start", "finish_stats_collective"),
+                ("stop", "finish_stats_collective"),
+                ("start", "finish_stats_d2h"),
+                ("stop", "finish_stats_d2h"),
+            ],
         )
 
     def test_all_empty_row_cat_preserves_autograd(self):

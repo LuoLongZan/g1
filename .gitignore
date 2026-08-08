@@ -15,6 +15,11 @@ old_files
 *.out
 __pycache__
 *.npy
+*.npz
+*.ply
+*.pt
+*.pth
+*.jsonl
 scripts/
 data
 results

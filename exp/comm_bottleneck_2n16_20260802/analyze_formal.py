@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import json
 import re
@@ -46,6 +47,20 @@ PLY_GROUPS = {
 LOSS_RE = re.compile(r"iteration\[[^]]+\) loss: \[(.*?)\] image: (\[.*\])")
 FLOAT32_RE = re.compile(r"np\.float32\(([^)]+)\)")
 EPOCH_RE = re.compile(r"epoch (\d+) loss: ([0-9eE+.-]+)")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Analyze a topology-matched B1-C1-C2-B2 performance contract."
+    )
+    for arm in ("b1", "c1", "c2", "b2"):
+        parser.add_argument(
+            f"--{arm}",
+            type=Path,
+            default=ARMS[arm],
+            help=f"artifact directory for {arm.upper()}",
+        )
+    return parser.parse_args()
 
 
 def percentile(values, q):
@@ -231,6 +246,9 @@ def compare_loss(lhs, rhs):
 
 
 def main():
+    cli = parse_args()
+    for arm in ARMS:
+        ARMS[arm] = getattr(cli, arm).resolve()
     summaries = {name: arm_summary(path) for name, path in ARMS.items()}
     logs = {name: summaries[name].pop("log") for name in ARMS}
     camera_order_equal = all(
@@ -290,6 +308,7 @@ def main():
                 }
             )
     output = {
+        "contract": {"arms": {arm: str(path) for arm, path in ARMS.items()}},
         "arms": summaries,
         "performance": {
             "baseline_critical_mean_ms": baseline_mean,

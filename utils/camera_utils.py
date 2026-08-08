@@ -24,13 +24,17 @@ from PIL import Image
 
 def loadCam(args, id, cam_info, decompressed_image=None, return_image=False):
     orig_w, orig_h = cam_info.width, cam_info.height
-    assert (
-        orig_w == utils.get_img_width() and orig_h == utils.get_img_height()
-    ), "All images should have the same size. "
+    # Multi-rig COLMAP scenes can contain slightly different resolutions.  For
+    # example, H3DGS Campus uses five camera models spanning 1435/1436 pixels in
+    # width and 1074--1077 pixels in height.  Grendel still needs one global
+    # resolution so images can be batched and every rank uses the same
+    # rasterizer tile grid.  Keep each camera's FoV, but resize its GT image to
+    # the deterministic reference resolution selected in scene/__init__.py.
+    ref_w, ref_h = utils.get_img_width(), utils.get_img_height()
 
     args = get_args()
     log_file = get_log_file()
-    resolution = orig_w, orig_h
+    resolution = ref_w, ref_h
     # NOTE: we do not support downsampling here.
 
     # may use cam_info.uid

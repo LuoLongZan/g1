@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ "$#" -ne 3 ]]; then
-  echo "usage: bash launch_profile_arm.sh normal|fused|route|fused_route|elastic|fused_elastic|imbalance|fused_imbalance|kernels|grad_normal|grad_fused_route PORT OUTPUT" >&2
+  echo "usage: bash launch_profile_arm.sh normal|fused|route|fused_route|elastic|fused_elastic|imbalance|fused_imbalance|kernels|grad_normal|grad_fused|grad_fused_route PORT OUTPUT" >&2
   exit 2
 fi
 
@@ -18,7 +18,7 @@ GPU_LIST_SHA256=72e57236b2b33fbe4f06a38544b44a57beb8de2c47c8143f33321f478cdf4e37
 EXPECTED_RASTERIZER_SHA256=163bc1689719e45f31b9aebe243ed82a04ea3add51da54de1ece7e0ff9ea5212
 
 case "$ROLE" in
-  normal|fused|route|fused_route|elastic|fused_elastic|imbalance|fused_imbalance|kernels|grad_normal|grad_fused_route) ;;
+  normal|fused|route|fused_route|elastic|fused_elastic|imbalance|fused_imbalance|kernels|grad_normal|grad_fused|grad_fused_route) ;;
   *) echo "invalid role: $ROLE" >&2; exit 2 ;;
 esac
 
@@ -99,7 +99,7 @@ export NCCL_NET_GDR_LEVEL=0
 
 diagnostic_args=()
 profile_args=(--profile_phases --profile_warmup_batches 20 --profile_max_batches 40)
-if [[ "$ROLE" == fused || "$ROLE" == fused_route || "$ROLE" == fused_elastic || "$ROLE" == fused_imbalance || "$ROLE" == grad_fused_route ]]; then
+if [[ "$ROLE" == fused || "$ROLE" == fused_route || "$ROLE" == fused_elastic || "$ROLE" == fused_imbalance || "$ROLE" == grad_fused || "$ROLE" == grad_fused_route ]]; then
   diagnostic_args+=(--fused_screen_exchange)
 fi
 if [[ "$ROLE" == route || "$ROLE" == fused_route || "$ROLE" == grad_fused_route ]]; then
@@ -113,7 +113,7 @@ if [[ "$ROLE" == imbalance || "$ROLE" == fused_imbalance ]]; then
 elif [[ "$ROLE" == kernels ]]; then
   diagnostic_args+=(--profile_kernels 5)
 fi
-if [[ "$ROLE" == grad_normal || "$ROLE" == grad_fused_route ]]; then
+if [[ "$ROLE" == grad_normal || "$ROLE" == grad_fused || "$ROLE" == grad_fused_route ]]; then
   export GRENDEL_GAUSSIAN_GRAD_SNAPSHOT_ITERS=1,513,993,1009
   export GRENDEL_GAUSSIAN_GRAD_SNAPSHOT_MODE=dump
   profile_args=()

@@ -3,6 +3,7 @@ import torch.distributed as dist
 import torch
 import time
 import utils.general_utils as utils
+from utils import profile_phases
 import diff_gaussian_rasterization
 
 ########################## Utility Functions ##########################
@@ -1121,6 +1122,10 @@ def finish_strategy_final(
     batched_cameras, strategy_history, batched_strategies, batched_statistic_collector
 ):
     args = utils.get_args()
+    prof = profile_phases.get_profiler()
+    profile_finish = prof is not None and prof.enabled and prof.recording
+    if profile_finish:
+        prof.start_nested("finish_feedback_prepare")
     batched_running_time = []
     for idx, strategy in enumerate(batched_strategies):
         if utils.GLOBAL_RANK not in strategy.gpu_ids:
@@ -1143,13 +1148,29 @@ def finish_strategy_final(
         batched_running_time.append(
             _strategy_feedback_value(stats, strategy, args, utils.GLOBAL_RANK)
         )
+    if profile_finish:
+        prof.stop_nested("finish_feedback_prepare")
 
-    gpu_camera_running_time = utils.our_allgather_among_cpu_processes_float_list(
-        batched_running_time, utils.DEFAULT_GROUP
-    )
+    if profile_finish:
+        prof.start_nested("finish_stats_allgather")
+    if profile_finish:
+        gpu_camera_running_time = utils.our_allgather_among_cpu_processes_float_list(
+            batched_running_time, utils.DEFAULT_GROUP, profiler=prof
+        )
+    else:
+        # Preserve the historical two-argument call shape for downstream
+        # wrappers and monkeypatches when profiling is disabled.
+        gpu_camera_running_time = utils.our_allgather_among_cpu_processes_float_list(
+            batched_running_time, utils.DEFAULT_GROUP
+        )
+    if profile_finish:
+        prof.stop_nested("finish_stats_allgather")
+        prof.start_nested("finish_history_store")
     strategy_history.store_stats(
         batched_cameras, gpu_camera_running_time, batched_strategies
     )
+    if profile_finish:
+        prof.stop_nested("finish_history_store")
 
     if (
         (utils.get_cur_iter() <= args.adjust_strategy_warmp_iterations)
@@ -1167,6 +1188,8 @@ def finish_strategy_final(
     ):
         return
 
+    if profile_finish:
+        prof.start_nested("finish_heuristic_update")
     for camera_id, (camera, strategy) in enumerate(
         zip(batched_cameras, batched_strategies)
     ):
@@ -1186,3 +1209,5 @@ def finish_strategy_final(
                 strategy_history.accum_heuristic[camera.uid] * args.heuristic_decay
                 + new_heuristic * (1 - args.heuristic_decay)
             )
+    if profile_finish:
+        prof.stop_nested("finish_heuristic_update")

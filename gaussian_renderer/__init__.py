@@ -752,6 +752,17 @@ def all_to_all_communication_final(
     fused_screen_exchange = bool(
         getattr(utils.get_args(), "fused_screen_exchange", False)
     )
+    if prof is not None and prof.enabled and prof.recording:
+        # gpui_to_gpuj_imgk_size is already a CPU Python list at this point.
+        # Keep registration O(1); PhaseProfiler aggregates it only after the
+        # step's existing CUDA synchronize, without another sync or collective.
+        prof.record_transport_source(
+            gpui_to_gpuj_imgk_size,
+            rank=utils.DEFAULT_GROUP.rank(),
+            ranks_per_node=utils.IN_NODE_GROUP.size(),
+            iteration=utils.get_cur_iter(),
+            mode="fused" if fused_screen_exchange else "default",
+        )
     batched_catted_screenspace_states = []
     batched_catted_screenspace_auxiliary_states = []
     batched_fused_screenspace_states = []

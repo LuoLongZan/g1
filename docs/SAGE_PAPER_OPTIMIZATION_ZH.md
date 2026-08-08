@@ -102,9 +102,30 @@ SAGE ：forward A2A(11列)                  + backward A2A(9列)
 
 原因是当前全秩梯度和最终 PLY 的 baseline-repeat envelope 门禁尚未通过。方法点本身已经成立，但最终论文 claim 仍需完成数值稳定性修复、完整训练和多场景验证。
 
+## fused-only 因果消融（2026-08-03）
+
+为了验证收益究竟来自普通 collective fusion，还是来自完整语义路径，后续剥离了
+visibility-invariant route reuse，只保留 forward 11 列、backward 9 列的 fused schema，
+并重新执行 2x8 H20 `B1 -> C1 -> C2 -> B2`：
+
+| 候选 | critical mean | speedup | apparent communication | 是否两次均快于基线 |
+|---|---:|---:|---:|---|
+| 完整 SAGE | 71.118231 ms | 1.019408x | -18.96% | 是 |
+| fused-only | 72.285099 ms | 1.002589x | -14.61% | 否 |
+
+fused-only 的 pack 下降 `48.84%`、backward collective 下降 `27.37%`，但大部分 phase
+收益被 route、size/arrival wait 与 render skew 遮蔽。这项负消融反而强化了论文机制：
+SAGE 不是普通的“两次通信合成一次”，而是由 autograd liveness、peer-major layout 和
+rasterizer visibility invariant 共同定义的临界路径重构。
+
+同时，fused-only 的严格梯度门仍失败；去掉 route reuse 后 candidate-repeat 最坏 ratio
+从 `359.65x` 降到 `24.06x`，但仍有 `205/384` 个 key 超出 baseline-repeat envelope。
+因此这项消融不能解除上面的严格正确性边界。
+
 ## 实现与完整证据
 
 - 核心实现：`gaussian_renderer/fused_screen_exchange.py`
 - 集成位置：`gaussian_renderer/__init__.py`
 - 分布式合同测试：`tests/test_fused_screen_exchange_distributed.py`
 - 完整 2n16 报告：`exp/comm_bottleneck_2n16_20260802/RESULTS.md`
+- fused-only 因果复验：`exp/comm_bottleneck_2n16_20260803/RESULTS.md`

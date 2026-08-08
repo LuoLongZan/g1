@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 
 import torch
 
@@ -11,6 +12,22 @@ SCHEMA = "grendel.gaussian_gradient_snapshot.v1"
 STAGE = "post_bsz_pre_step"
 ITERATIONS_ENV = "GRENDEL_GAUSSIAN_GRAD_SNAPSHOT_ITERS"
 MODE_ENV = "GRENDEL_GAUSSIAN_GRAD_SNAPSHOT_MODE"
+SEQUENCE_ID_ENV = "GRENDEL_GAUSSIAN_GRAD_SEQUENCE_ID"
+ARM_ROLE_ENV = "GRENDEL_GAUSSIAN_GRAD_ARM_ROLE"
+RUN_ID_ENV = "GRENDEL_GAUSSIAN_GRAD_RUN_ID"
+IMPLEMENTATION_SHA256_ENV = "GRENDEL_GAUSSIAN_GRAD_IMPLEMENTATION_SHA256"
+LAUNCH_CONTRACT_SHA256_ENV = "GRENDEL_GAUSSIAN_GRAD_LAUNCH_CONTRACT_SHA256"
+
+_IDENTITY_ENV_FIELDS = (
+    (SEQUENCE_ID_ENV, "sequence_id"),
+    (ARM_ROLE_ENV, "arm_role"),
+    (RUN_ID_ENV, "run_id"),
+    (IMPLEMENTATION_SHA256_ENV, "implementation_sha256"),
+    (LAUNCH_CONTRACT_SHA256_ENV, "launch_contract_sha256"),
+)
+_ARM_ROLES = frozenset(("B1", "C1", "C2", "B2"))
+_SAFE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def parse_snapshot_iterations(value):
@@ -29,6 +46,44 @@ def parse_snapshot_iterations(value):
     return frozenset(iterations)
 
 
+def _snapshot_identity_from_env(environ):
+    present = [
+        env_name
+        for env_name, _field in _IDENTITY_ENV_FIELDS
+        if env_name in environ
+    ]
+    if not present:
+        return None
+    if len(present) != len(_IDENTITY_ENV_FIELDS):
+        missing = [
+            env_name
+            for env_name, _field in _IDENTITY_ENV_FIELDS
+            if env_name not in environ
+        ]
+        raise ValueError(
+            "Gaussian gradient snapshot identity requires all five variables; "
+            f"missing: {', '.join(missing)}"
+        )
+
+    identity = {
+        field: str(environ[env_name]) for env_name, field in _IDENTITY_ENV_FIELDS
+    }
+    for field in ("sequence_id", "run_id"):
+        if _SAFE_ID_PATTERN.fullmatch(identity[field]) is None:
+            raise ValueError(
+                f"GRENDEL_GAUSSIAN_GRAD_{field.upper()} must be a safe non-empty token"
+            )
+    if identity["arm_role"] not in _ARM_ROLES:
+        raise ValueError(f"{ARM_ROLE_ENV} must be one of B1, C1, C2, B2")
+    for env_name, field in (
+        (IMPLEMENTATION_SHA256_ENV, "implementation_sha256"),
+        (LAUNCH_CONTRACT_SHA256_ENV, "launch_contract_sha256"),
+    ):
+        if _SHA256_PATTERN.fullmatch(identity[field]) is None:
+            raise ValueError(f"{env_name} must be 64 lowercase hexadecimal characters")
+    return identity
+
+
 def gradient_snapshot_config_from_env(environ=None):
     environ = os.environ if environ is None else environ
     iterations = parse_snapshot_iterations(environ.get(ITERATIONS_ENV, ""))
@@ -37,7 +92,11 @@ def gradient_snapshot_config_from_env(environ=None):
     mode = str(environ.get(MODE_ENV, "dump") or "dump").strip().lower()
     if mode not in ("dump", "hash"):
         raise ValueError(f"{MODE_ENV} must be dump or hash")
-    return {"iterations": iterations, "mode": mode}
+    config = {"iterations": iterations, "mode": mode}
+    identity = _snapshot_identity_from_env(environ)
+    if identity is not None:
+        config["identity"] = identity
+    return config
 
 
 def _tensor_bytes(tensor):
@@ -148,6 +207,13 @@ def maybe_save_gaussian_gradient_snapshot(
         "aggregate_sha256": aggregate.hexdigest(),
         "tensor_file": tensor_name,
     }
+    if "identity" in config:
+        common.update(
+            {
+                field: config["identity"][field]
+                for _env_name, field in _IDENTITY_ENV_FIELDS
+            }
+        )
     if tensor_name is not None:
         payload = dict(common)
         payload["gradients"] = gradients

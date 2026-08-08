@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from pathlib import Path
@@ -20,6 +21,20 @@ ARMS = {
 ITERATIONS = (1, 513, 993, 1009)
 PAIRS = ("b1_b2", "c1_c2", "b1_c1", "b2_c2")
 EXPECTED_FIELDS = ("xyz", "f_dc", "f_rest", "opacity", "scaling", "rotation")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Compare a topology-matched B1-C1-C2-B2 gradient contract."
+    )
+    for arm in ("b1", "c1", "c2", "b2"):
+        parser.add_argument(
+            f"--{arm}",
+            type=Path,
+            default=ARMS[arm],
+            help=f"artifact directory for {arm.upper()}",
+        )
+    return parser.parse_args()
 
 
 def snapshot_path(arm, iteration, rank):
@@ -71,6 +86,9 @@ def update_stats(stats, delta, iteration, rank, field, lhs, rhs):
 
 
 def main():
+    cli = parse_args()
+    for arm in ARMS:
+        ARMS[arm] = getattr(cli, arm).resolve()
     aggregate = {
         pair: {
             str(iteration): {field: empty_stats() for field in EXPECTED_FIELDS}
@@ -189,6 +207,7 @@ def main():
     repeat_failures = ordered_failures(failures["candidate_repeat"])
     output = {
         "contract": {
+            "arms": {arm: str(path) for arm, path in ARMS.items()},
             "iterations": list(ITERATIONS),
             "ranks": 16,
             "fields": list(EXPECTED_FIELDS),
